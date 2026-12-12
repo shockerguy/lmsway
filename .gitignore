@@ -1,0 +1,109 @@
+# ==========================================
+# 1. Model Weights & Checkpoints
+# ==========================================
+models/
+weights/
+checkpoints/
+adapters/
+loras/
+*.safetensors
+*.gguf
+*.ggml
+*.bin
+*.pt
+*.pth
+*.onnx
+*.engine
+*.trt
+*.plan
+*.mar
+*.h5
+*.tflite
+*.pb
+
+# ==========================================
+# 2. Inference Engine & Framework Caches
+# ==========================================
+# Hugging Face & PyTorch
+.cache/
+huggingface/
+hub/
+transformers_cache/
+torch_cache/
+triton_cache/
+.triton/
+
+# vLLM, SGLang, TensorRT-LLM & Local Engines
+.vllm_cache/
+.sglang/
+.ollama/
+.llamacpp/
+llama.cpp/
+*.kv_cache
+llama-server.log
+
+# ==========================================
+# 3. API Keys, Secrets & Configs
+# ==========================================
+.env
+.env.*
+!.env.example
+secrets.yaml
+secrets.json
+*credentials*.json
+*token*.json
+
+# ==========================================
+# 4. Evaluation, Prompts & Inference Logs
+# ==========================================
+outputs/
+results/
+eval_results/
+benchmarks/
+traces/
+*.jsonl
+!sample_*.jsonl
+
+# ==========================================
+# 5. Standard Python & Environment
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual Environments (venv, uv, conda)
+.venv/
+venv/
+env/
+ENV/
+.uv/
+.conda/
+
+# ==========================================
+# 6. Notebooks, IDEs & OS Files
+# ==========================================
+.ipynb_checkpoints/
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
