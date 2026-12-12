@@ -14,14 +14,13 @@
 
 .chatbox {
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   gap: 8px;
   width: 100%;
   max-width: 720px;
   padding: 8px 8px 8px 20px;
   box-sizing: border-box;
   border: 1px solid var(--border);
-  border-radius: 28px;
   background: var(--bg);
   box-shadow: var(--shadow);
   transition: border-color 0.2s;
@@ -55,11 +54,10 @@
   flex: none;
   display: grid;
   place-items: center;
-  width: 40px;
-  height: 40px;
+  width: 36px;
+  height: 36px;
   padding: 0;
   border: none;
-  border-radius: 50%;
   background: var(--accent);
   color: var(--bg);
   cursor: pointer;
