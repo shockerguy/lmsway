@@ -1,11 +1,11 @@
 # ==========================================
 # 1. Model Weights & Checkpoints
 # ==========================================
-models/
-weights/
-checkpoints/
-adapters/
-loras/
+server/**/models/
+server/**/weights/
+server/**/checkpoints/
+server/**/adapters/
+server/**/loras/
 *.safetensors
 *.gguf
 *.ggml
@@ -27,7 +27,7 @@ loras/
 # Hugging Face & PyTorch
 .cache/
 huggingface/
-hub/
+server/**/hub/
 transformers_cache/
 torch_cache/
 triton_cache/
@@ -56,11 +56,11 @@ secrets.json
 # ==========================================
 # 4. Evaluation, Prompts & Inference Logs
 # ==========================================
-outputs/
-results/
-eval_results/
-benchmarks/
-traces/
+server/**/outputs/
+server/**/results/
+server/**/eval_results/
+server/**/benchmarks/
+server/**/traces/
 *.jsonl
 !sample_*.jsonl
 
@@ -75,14 +75,14 @@ __pycache__/
 build/
 develop-eggs/
 dist/
-downloads/
+server/**/downloads/
 eggs/
 .eggs/
-lib/
-lib64/
-parts/
+server/**/lib/
+server/**/lib64/
+server/**/parts/
 sdist/
-var/
+server/**/var/
 wheels/
 *.egg-info/
 .installed.cfg
@@ -104,6 +104,27 @@ ENV/
 .idea/
 *.swp
 *.swo
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
 .DS_Store
 Thumbs.db
+
+# ==========================================
+# 7. Node.js & Frontend (client)
+# ==========================================
+# Dependencies & Build
+node_modules/
+dist-ssr/
+*.local
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
 
