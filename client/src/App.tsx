@@ -1,9 +1,44 @@
-import { useState, type FormEvent, type KeyboardEvent } from 'react'
+import { useEffect, useState, type FormEvent, type KeyboardEvent } from 'react'
 import './App.css'
+
+const WS_URL = `ws://${window.location.hostname}:8000`
+const RECONNECT_DELAY_MS = 2000
+
+type Ping = { type: 'ping'; seq: number; ts: number }
 
 function App() {
   const [input, setInput] = useState('')
   const canSend = input.trim().length > 0
+  const [connected, setConnected] = useState(false)
+  const [lastPing, setLastPing] = useState<Ping | null>(null)
+
+  // Stay connected to the server's websocket; it sends a ping every second.
+  useEffect(() => {
+    let ws: WebSocket
+    let retry: number | undefined
+    let stopped = false
+
+    const connect = () => {
+      ws = new WebSocket(WS_URL)
+      ws.onopen = () => setConnected(true)
+      ws.onmessage = (event) => {
+        const msg = JSON.parse(event.data)
+        if (msg.type === 'ping') setLastPing(msg)
+      }
+      ws.onclose = () => {
+        if (stopped) return
+        setConnected(false)
+        retry = window.setTimeout(connect, RECONNECT_DELAY_MS)
+      }
+    }
+    connect()
+
+    return () => {
+      stopped = true
+      window.clearTimeout(retry)
+      ws.close()
+    }
+  }, [])
 
   function send() {
     const prompt = input.trim()
@@ -53,6 +88,10 @@ function App() {
         </button>
       </form>
       <p className="chat-hint"><code className="key">Enter</code> to send; <code className="key">Shift</code>+<code className="key">Enter</code> for a new line</p>
+      <p className="chat-hint">
+        Server: {connected ? 'connected' : 'disconnected'}
+        {lastPing && ` · last ping #${lastPing.seq} at ${new Date(lastPing.ts * 1000).toLocaleTimeString()}`}
+      </p>
     </main>
   )
 }

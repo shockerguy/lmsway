@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
-"""Generate a response from Qwen4-35B-A3B (Q4_K_M GGUF) on the local GPU via llama.cpp.
+"""LMSway server.
 
 Usage:
+    python ./main.py
+        Start the websocket server on ws://localhost:8000. While a client is connected it
+        receives a small JSON ping every second: {"type": "ping", "seq": <n>, "ts": <unix time>}.
+
     python ./main.py "<input string>"
+        Generate a response from Qwen4-35B-A3B (Q4_K_M GGUF) on the local GPU via llama.cpp.
 
 Optional environment variables:
+    LMSWAY_HOST      interface the websocket server binds to (default localhost)
     QWEN_REASONING   off (default) | low | high | xhigh   -- thinking effort
     QWEN_MAX_TOKENS  max tokens to generate (default 4096, or 32768 when thinking)
 """
+import asyncio
 import glob
 import json
 import os
@@ -17,6 +24,13 @@ import sys
 import time
 import urllib.error
 import urllib.request
+
+from websockets.asyncio.server import ServerConnection, serve
+from websockets.exceptions import ConnectionClosed
+
+WS_HOST = os.environ.get("LMSWAY_HOST", "localhost")
+WS_PORT = 8000
+PING_INTERVAL_S = 1.0
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 SERVER_BIN = os.path.join(ROOT, "llama.cpp", "bin", "llama-server")
@@ -54,12 +68,29 @@ def fail(msg: str):
     sys.exit(1)
 
 
-def main():
-    if len(sys.argv) < 2:
-        print(__doc__.strip(), file=sys.stderr)
-        sys.exit(2)
-    prompt = " ".join(sys.argv[1:])
+async def ping_client(ws: ServerConnection):
+    """Send a small ping message every second until the client disconnects."""
+    peer = ws.remote_address
+    print(f"client connected: {peer}", flush=True)
+    seq = 0
+    try:
+        while True:
+            seq += 1
+            await ws.send(json.dumps({"type": "ping", "seq": seq, "ts": time.time()}))
+            await asyncio.sleep(PING_INTERVAL_S)
+    except ConnectionClosed:
+        pass
+    finally:
+        print(f"client disconnected: {peer}", flush=True)
 
+
+async def serve_websocket():
+    async with serve(ping_client, WS_HOST, WS_PORT) as server:
+        print(f"websocket server listening on ws://{WS_HOST}:{WS_PORT}", flush=True)
+        await server.serve_forever()
+
+
+def generate(prompt: str):
     shards = sorted(glob.glob(MODEL_GLOB))
     if not shards:
         fail(f"model not found (expected {MODEL_GLOB})")
@@ -118,6 +149,16 @@ def main():
             server.wait(timeout=30)
         except subprocess.TimeoutExpired:
             server.kill()
+
+
+def main():
+    if len(sys.argv) > 1:
+        generate(" ".join(sys.argv[1:]))
+        return
+    try:
+        asyncio.run(serve_websocket())
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":
