@@ -14,7 +14,7 @@
 
 .chatbox {
   display: flex;
-  align-items: center;
+  align-items: flex-end; /* keep send button at bottom as textarea grows */
   gap: 8px;
   width: 100%;
   max-width: 720px;
@@ -56,6 +56,7 @@
   place-items: center;
   width: 36px;
   height: 36px;
+  margin-bottom: 2px; /* centers button on a single-line input (40px tall) */
   padding: 0;
   border: none;
   background: var(--accent);
@@ -82,4 +83,9 @@
 .chat-hint {
   font-size: 13px;
   color: var(--text);
+}
+
+code.key  {
+  font-size: 13px;
+  padding: 3px 6px;
 }

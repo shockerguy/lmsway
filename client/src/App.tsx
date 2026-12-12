@@ -52,7 +52,7 @@ function App() {
           </svg>
         </button>
       </form>
-      <p className="chat-hint">Enter to send · Shift+Enter for a new line</p>
+      <p className="chat-hint"><code className="key">Enter</code> to send; <code className="key">Shift</code>+<code className="key">Enter</code> for a new line</p>
     </main>
   )
 }
