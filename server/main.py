@@ -10,8 +10,8 @@ Usage:
         Generate a response from Qwen4-35B-A3B (Q4_K_M GGUF) on the local GPU via llama.cpp.
 
 Optional environment variables:
-    LMSWAY_HOST      interface the websocket server binds to (default localhost)
-    QWEN_REASONING   off (default) | low | high | xhigh   -- thinking effort
+    SERVER_ADRRESS   interface the websocket server binds to (default localhost)
+    QWEN_REASONING   off | low (default) | high | xhigh   -- thinking effort
     QWEN_MAX_TOKENS  max tokens to generate (default 4096, or 32768 when thinking)
 """
 import asyncio
@@ -28,8 +28,8 @@ import urllib.request
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
-WS_HOST = os.environ.get("LMSWAY_HOST", "localhost")
-WS_PORT = 8000
+WS_HOST = os.environ.get("SERVER_ADDRESS", "localhost")
+WS_PORT = os.environ.get("PORT", 8000)
 PING_INTERVAL_S = 1.0
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -97,7 +97,7 @@ def generate(prompt: str):
     if not os.path.exists(SERVER_BIN):
         fail(f"llama-server not found at {SERVER_BIN}")
 
-    effort = os.environ.get("QWEN_REASONING", "off").lower()
+    effort = os.environ.get("QWEN_REASONING", "low").lower()
     thinking = effort != "off"
     max_tokens = int(os.environ.get("QWEN_MAX_TOKENS", 32768 if thinking else 4096))
 

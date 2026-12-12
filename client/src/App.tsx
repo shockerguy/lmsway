@@ -1,7 +1,11 @@
+import path from 'node:path';
+import dotenv from 'dotenv';
 import { useEffect, useState, type FormEvent, type KeyboardEvent } from 'react'
 import './App.css'
 
-const WS_URL = `ws://${window.location.hostname}:8000`
+dotenv.config({ path: path.resolve(__dirname, '../../.env') });
+
+const WS_URL = `ws://${process.env.SERVER_ADDRESS}:${process.env.PORT}`
 const RECONNECT_DELAY_MS = 2000
 
 type Ping = { type: 'ping'; seq: number; ts: number }
