@@ -1,14 +1,59 @@
-import { useState } from 'react'
+import { useState, type FormEvent, type KeyboardEvent } from 'react'
 import './App.css'
 
 function App() {
-  
+  const [input, setInput] = useState('')
+  const canSend = input.trim().length > 0
+
+  function send() {
+    const prompt = input.trim()
+    if (!prompt) return
+    // TODO: send the prompt to the LLM server once it exposes an HTTP API.
+    console.log('prompt:', prompt)
+    setInput('')
+  }
+
+  function handleSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    send()
+  }
+
+  function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    // Enter sends, Shift+Enter inserts a newline; ignore Enter while an IME is composing.
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault()
+      send()
+    }
+  }
 
   return (
-    <>
-      <head><title>LMSway</title></head>
+    <main className="chat">
       <h1>LMSway</h1>
-    </>
+      <form className="chatbox" onSubmit={handleSubmit}>
+        <textarea
+          className="chatbox-input"
+          aria-label="Message"
+          placeholder="Ask anything…"
+          rows={1}
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={handleKeyDown}
+          autoFocus
+        />
+        <button
+          type="submit"
+          className="chatbox-send"
+          aria-label="Send message"
+          disabled={!canSend}
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M12 19V5" />
+            <path d="m5 12 7-7 7 7" />
+          </svg>
+        </button>
+      </form>
+      <p className="chat-hint">Enter to send · Shift+Enter for a new line</p>
+    </main>
   )
 }
 
