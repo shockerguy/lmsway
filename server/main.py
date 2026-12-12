@@ -28,6 +28,10 @@ import urllib.request
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
+from dotenv import load_dotenv
+
+load_dotenv(dotenv_path="../.env")
+
 WS_HOST = os.environ.get("SERVER_ADDRESS", "localhost")
 WS_PORT = os.environ.get("PORT", 8000)
 PING_INTERVAL_S = 1.0
