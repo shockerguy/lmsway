@@ -51,15 +51,26 @@
 }
 
 #root {
-  width: 1126px;
-  max-width: 100%;
-  margin: 0 auto;
+  position: relative;
+  width: 100%;
   text-align: center;
-  border-inline: 1px solid var(--border);
   min-height: 100svh;
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
+}
+
+/* Side lines of the content column, full window height (header included). */
+#root::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 1126px;
+  max-width: 100%;
+  margin-inline: auto;
+  box-sizing: border-box;
+  border-inline: 1px solid var(--border);
+  pointer-events: none;
 }
 
 body {
