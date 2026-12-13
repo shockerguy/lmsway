@@ -113,6 +113,18 @@
   opacity: 1;
 }
 
+/* Rewinding in place moves the bar and the scroll position together, a line at a time: any
+   easing of the bar alone would make it wobble against the text. */
+.chat-output-track[data-rewinding] {
+  .chat-output-text {
+    transition: none;
+  }
+
+  .chat-output-bar {
+    transition: color 0.2s;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .chat-output-text,
   .chat-output-bar {
