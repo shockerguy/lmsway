@@ -3,6 +3,9 @@
 # Websocket server started by server/main.py (port 8000).
 websockets==17.4
 
+# Loads SERVER_ADDRESS / PORT from the repo-root .env (shared with the client).
+python-dotenv>=1.0
+
 # This package provides the `hf` CLI used to download the model weights
 # (ggml-org/Qwen4-35B-A3B-GGUF, Q4_K_M) into server/models/.
 # The hf_xet extra enables faster downloads from Hugging Face's Xet storage.

@@ -5,12 +5,14 @@ Usage:
     python ./main.py
         Start the websocket server on ws://localhost:8000. While a client is connected it
         receives a small JSON ping every second: {"type": "ping", "seq": <n>, "ts": <unix time>}.
+        It also streams placeholder (Lorem ipsum) tokens on request; see handle_message().
 
     python ./main.py "<input string>"
         Generate a response from Qwen4-35B-A3B (Q4_K_M GGUF) on the local GPU via llama.cpp.
 
-Optional environment variables:
-    SERVER_ADRRESS   interface the websocket server binds to (default localhost)
+Optional environment variables (also read from the repo-root .env):
+    SERVER_ADDRESS   interface the websocket server binds to (default localhost)
+    PORT             websocket server port (default 8000)
     QWEN_REASONING   off | low (default) | high | xhigh   -- thinking effort
     QWEN_MAX_TOKENS  max tokens to generate (default 4096, or 32768 when thinking)
 """
@@ -18,6 +20,7 @@ import asyncio
 import glob
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -25,18 +28,41 @@ import time
 import urllib.error
 import urllib.request
 
+from dotenv import load_dotenv
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
-from dotenv import load_dotenv
+ROOT = os.path.dirname(os.path.abspath(__file__))
 
-load_dotenv(dotenv_path="../.env")
+# Resolve .env relative to this file, not the working directory. Variables already set
+# in the environment take precedence over values in the file.
+load_dotenv(os.path.join(ROOT, "..", ".env"))
 
-WS_HOST = os.environ.get("SERVER_ADDRESS", "localhost")
-WS_PORT = os.environ.get("PORT", 8000)
+WS_HOST = os.environ.get("SERVER_ADDRESS") or "localhost"
+WS_PORT = int(os.environ.get("PORT") or 8000)
 PING_INTERVAL_S = 1.0
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
+# Placeholder output streamed to the client until the real model is wired into the websocket.
+PLACEHOLDER_TEXT = (
+    "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut "
+    "labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco "
+    "laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in "
+    "voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat "
+    "non proident, sunt in culpa qui officia deserunt mollit anim id est laborum. Sed ut "
+    "perspiciatis unde omnis iste natus error sit voluptatem accusantium doloremque laudantium, "
+    "totam rem aperiam, eaque ipsa quae ab illo inventore veritatis et quasi architecto beatae "
+    "vitae dicta sunt explicabo. Nemo enim ipsam voluptatem quia voluptas sit aspernatur aut odit "
+    "aut fugit, sed quia consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt. "
+    "Neque porro quisquam est, qui dolorem ipsum quia dolor sit amet, consectetur, adipisci velit, "
+    "sed quia non numquam eius modi tempora incidunt ut labore et dolore magnam aliquam quaerat "
+    "voluptatem. Ut enim ad minima veniam, quis nostrum exercitationem ullam corporis suscipit "
+    "laboriosam, nisi ut aliquid ex ea commodi consequatur."
+)
+# Words, each keeping its leading space, so joining the tokens reproduces the text.
+TOKENS = re.findall(r"\s*\S+", PLACEHOLDER_TEXT)
+TOKEN_DELAY_S = 0.04  # pause between tokens so the text visibly streams
+MAX_QUOTA = 64  # most tokens a client can have outstanding at once
+
 SERVER_BIN = os.path.join(ROOT, "llama.cpp", "bin", "llama-server")
 MODEL_GLOB = os.path.join(ROOT, "models", "Qwen4-35B-A3B-GGUF", "Qwen4-35B-A3B-Q4_K_M-00001-of-*.gguf")
 LOG_FILE = os.path.join(ROOT, "llama-server.log")
@@ -72,10 +98,51 @@ def fail(msg: str):
     sys.exit(1)
 
 
-async def ping_client(ws: ServerConnection):
+class TokenSession:
+    """Per-connection state of the placeholder token stream.
+
+    `epoch` is chosen by the client and bumped on every rewind; every message the server
+    sends carries it, so the client can discard tokens that were already in flight when it
+    rewound. `quota` is how many more tokens the client has asked for.
+    """
+
+    def __init__(self):
+        self.epoch = 0
+        self.pos = 0  # index of the next token to send
+        self.quota = 0
+        self.wake = asyncio.Event()
+
+
+def is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def handle_message(session: TokenSession, raw: str | bytes):
+    """Apply one client message to the session.
+
+    {"type": "rewind", "epoch": e, "length": k}  continue from token k under epoch e,
+                                                 cancelling anything still owed
+    {"type": "generate", "epoch": e, "count": n} stream n more tokens (ignored if e is stale)
+    """
+    try:
+        msg = json.loads(raw)
+    except ValueError:
+        return
+    if not isinstance(msg, dict) or not is_int(msg.get("epoch")):
+        return
+
+    if msg.get("type") == "rewind" and is_int(msg.get("length")):
+        session.epoch = msg["epoch"]
+        session.pos = max(0, min(msg["length"], len(TOKENS)))
+        session.quota = 0
+    elif msg.get("type") == "generate" and is_int(msg.get("count")):
+        if msg["epoch"] == session.epoch and msg["count"] > 0:
+            session.quota = min(session.quota + msg["count"], MAX_QUOTA)
+            session.wake.set()
+
+
+async def ping_loop(ws: ServerConnection):
     """Send a small ping message every second until the client disconnects."""
-    peer = ws.remote_address
-    print(f"client connected: {peer}", flush=True)
     seq = 0
     try:
         while True:
@@ -84,12 +151,56 @@ async def ping_client(ws: ServerConnection):
             await asyncio.sleep(PING_INTERVAL_S)
     except ConnectionClosed:
         pass
+
+
+async def stream_tokens(ws: ServerConnection, session: TokenSession):
+    """Send placeholder tokens one at a time for as long as the client is owed some."""
+    end_message = {"type": "end", "length": len(TOKENS)}
+    try:
+        while True:
+            await session.wake.wait()
+            if session.quota <= 0:
+                session.wake.clear()
+                continue
+
+            epoch = session.epoch
+            if session.pos >= len(TOKENS):
+                session.quota = 0
+                await ws.send(json.dumps({**end_message, "epoch": epoch}))
+                continue
+
+            index = session.pos
+            session.pos += 1
+            session.quota -= 1
+            await ws.send(json.dumps({"type": "token", "epoch": epoch, "index": index, "text": TOKENS[index]}))
+            if session.pos >= len(TOKENS) and session.epoch == epoch:
+                # That was the last token: tell the client now instead of on its next request.
+                session.quota = 0
+                await ws.send(json.dumps({**end_message, "epoch": epoch}))
+            await asyncio.sleep(TOKEN_DELAY_S)
+    except ConnectionClosed:
+        pass
+
+
+async def handle_client(ws: ServerConnection):
+    peer = ws.remote_address
+    print(f"client connected: {peer}", flush=True)
+    session = TokenSession()
+    tasks = [asyncio.create_task(ping_loop(ws)), asyncio.create_task(stream_tokens(ws, session))]
+    try:
+        async for raw in ws:
+            handle_message(session, raw)
+    except ConnectionClosed:
+        pass
     finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         print(f"client disconnected: {peer}", flush=True)
 
 
 async def serve_websocket():
-    async with serve(ping_client, WS_HOST, WS_PORT) as server:
+    async with serve(handle_client, WS_HOST, WS_PORT) as server:
         print(f"websocket server listening on ws://{WS_HOST}:{WS_PORT}", flush=True)
         await server.serve_forever()
 
