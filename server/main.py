@@ -57,6 +57,10 @@ PING_INTERVAL_S = 1.0
 MAX_QUOTA = 64  # most words a client can have outstanding at once
 LOOKAHEAD = 16  # words generated ahead of what the client asked for, so dragging feels instant
 RETRY_DELAY_S = 2.0  # pause before retrying a generation request that broke off
+# Most tokens one llama-server request may generate; longer responses take several requests.
+# Requests are closed early once the lookahead is full, which should cancel them, and this
+# bounds the work left over if it does not.
+REQUEST_TOKENS = 256
 
 # Placeholder output streamed when no model is available.
 PLACEHOLDER_TEXT = (
@@ -156,7 +160,8 @@ def find_model() -> str | None:
     return shards[0]
 
 
-def spawn_llama_server(model: str, port: int) -> subprocess.Popen:
+def spawn_llama_server(model: str, port: int, kwargs: dict | None = None) -> subprocess.Popen:
+    """Start llama-server; `kwargs` become its default chat template arguments."""
     cmd = [
         SERVER_BIN,
         "-m", model,              # llama.cpp picks up the remaining shards automatically
@@ -165,6 +170,8 @@ def spawn_llama_server(model: str, port: int) -> subprocess.Popen:
         "--host", "127.0.0.1",
         "--port", str(port),
     ]
+    if kwargs:
+        cmd += ["--chat-template-kwargs", json.dumps(kwargs)]
     with open(LOG_FILE, "w") as log:
         return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
 
@@ -204,7 +211,10 @@ class LlamaBackend:
     async def start(self):
         """Start llama-server if we own it and wait until it has loaded the model."""
         if self.model:
-            self.process = spawn_llama_server(self.model, int(self.base.rsplit(":", 1)[1]))
+            # The template arguments are also sent with every /apply-template request; making them
+            # the server's defaults too covers a server that ignores them there.
+            port = int(self.base.rsplit(":", 1)[1])
+            self.process = spawn_llama_server(self.model, port, template_kwargs(self.effort, self.thinking))
         deadline = time.monotonic() + LOAD_TIMEOUT_S
         while True:
             if self.process and self.process.poll() is not None:
@@ -241,6 +251,7 @@ class LlamaBackend:
         if prompt not in self.prompt_ids:
             templated = await self._post("/apply-template", {
                 "messages": [{"role": "user", "content": prompt}],
+                "add_generation_prompt": True,
                 "chat_template_kwargs": template_kwargs(self.effort, self.thinking),
             })
             # Tokenized here so the template's special tokens are parsed as such.
@@ -252,11 +263,13 @@ class LlamaBackend:
             self.prompt_ids[prompt] = tokenized["tokens"]
         return self.prompt_ids[prompt]
 
-    async def stream(self, prompt: str, generated: str, n_predict: int) -> AsyncIterator[tuple[str, bool]]:
-        """Continue the response to `prompt` after the text `generated`.
+    async def stream(self, prompt: str, generated: str, n_predict: int) -> AsyncIterator[tuple[str, str | None]]:
+        """Continue the response to `prompt` after the text `generated`, by up to `n_predict` tokens.
 
-        Yields (text, stopped) per model token. Closing the generator early closes the HTTP
-        stream, which makes llama-server drop the request.
+        Yields (text, stop) per model token; stop is None until the last, then "end" if the
+        response is complete or "limit" if this request reached its token limit first.
+        Closing the generator early closes the HTTP stream, which makes llama-server drop
+        the request.
         """
         await self.ready.wait()
         if self.error:
@@ -267,11 +280,13 @@ class LlamaBackend:
         # re-tokenized text cheap; only tokens that tokenize differently are evaluated again.
         request = {
             "prompt": [*prompt_ids, generated] if generated else prompt_ids,
-            "n_predict": n_predict,
+            "n_predict": min(n_predict, REQUEST_TOKENS),
             "stream": True,
             "cache_prompt": True,
             **self.sampling,
         }
+        capped = n_predict > REQUEST_TOKENS
+        chunks = 0
         async with self.client.stream("POST", "/completion", json=request) as response:
             if response.status_code != 200:
                 body = (await response.aread()).decode(errors="replace")
@@ -287,10 +302,16 @@ class LlamaBackend:
                     continue
                 if "error" in chunk:
                     raise GenerationError(f"/completion failed: {json.dumps(chunk['error'])[:500]}")
-                stopped = bool(chunk.get("stop"))
-                yield chunk.get("content") or "", stopped
-                if stopped:
-                    return
+                chunks += 1
+                if not chunk.get("stop"):
+                    yield chunk.get("content") or "", None
+                    continue
+                # A token limit only ends the response if it is the caller's; ours means go on.
+                # Without stop_type, count chunks (a token ending mid-character sends none).
+                stop_type = chunk.get("stop_type")
+                at_limit = stop_type == "limit" if stop_type else chunks >= REQUEST_TOKENS - 8
+                yield chunk.get("content") or "", "limit" if capped and at_limit else "end"
+                return
 
 
 class PlaceholderBackend:
@@ -307,14 +328,14 @@ class PlaceholderBackend:
     async def close(self):
         pass
 
-    async def stream(self, prompt: str, generated: str, n_predict: int) -> AsyncIterator[tuple[str, bool]]:
+    async def stream(self, prompt: str, generated: str, n_predict: int) -> AsyncIterator[tuple[str, str | None]]:
         rest = PLACEHOLDER_TEXT[len(generated):] if PLACEHOLDER_TEXT.startswith(generated) else ""
         pieces = re.findall(r"\s*\S+", rest)
         for i, piece in enumerate(pieces[:n_predict]):
             await asyncio.sleep(PLACEHOLDER_DELAY_S)
-            yield piece, i == len(pieces) - 1
+            yield piece, "end" if i == len(pieces) - 1 else None
         if not pieces:
-            yield "", True
+            yield "", "end"
 
 
 Backend = LlamaBackend | PlaceholderBackend
@@ -403,19 +424,21 @@ class Session:
                 self.finish()
                 break
             generated = "".join(self.words) + self.pending
-            progressed = False
+            progressed = False  # the request produced any text
             try:
                 stream = self.backend.stream(self.prompt, generated, budget)
                 try:
-                    async for text, stopped in stream:
-                        progressed = True
+                    async for text, stop in stream:
+                        progressed = progressed or bool(text)
                         words, self.pending = split_words(self.pending + text, final=False)
                         self.words.extend(words)
-                        if stopped:
+                        # A request that hit its limit without producing anything has run out
+                        # of context: that ends the response too.
+                        if stop == "end" or (stop == "limit" and not progressed):
                             self.finish()
-                        if words or stopped:
+                        if words or self.done:
                             self.wake.set()
-                        if stopped or len(self.words) - self.sent >= LOOKAHEAD:
+                        if stop or len(self.words) - self.sent >= LOOKAHEAD:
                             break
                 finally:
                     await stream.aclose()  # closes the HTTP stream, so llama-server stops
