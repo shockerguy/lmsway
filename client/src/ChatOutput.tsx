@@ -104,8 +104,9 @@ interface Live {
   /** Auto-scroll distance not yet scrolled (or rewound) because it is less than a pixel (or line). */
   autoCarry: number
   /**
-   * While a drag rewinds in place (see updateRewinding()), where the bar is shown, in unrounded
-   * pixels: it glides up continuously while barY follows it a line at a time. Otherwise null.
+   * While a drag rewinds in place (see updateRewinding()), where the bar is shown: barY steps up
+   * a line at a time and the box glides after it, with the bar shown wherever the glide has got
+   * to. Otherwise null.
    */
   rewindY: number | null
   /** While rewinding in place, the bar's distance from the top of the view, which it keeps. */
@@ -310,25 +311,27 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     if (!scroller) return
     const above = pointerAboveBar()
     if (s.rewindY === null) {
-      if (above > 0 && scroller.scrollTop > 0) {
-        s.rewindY = s.barY
-        s.rewindOffset = s.barY - scroller.scrollTop
+      // Judged by where the box is heading, so the last glide to the top does not count.
+      const heading = roundLine(s.scrollTarget ?? scroller.scrollTop)
+      if (above > 0 && heading >= LINE_HEIGHT) {
+        s.rewindOffset = s.barY - heading
+        s.rewindY = Math.round(scroller.scrollTop) + s.rewindOffset
+        s.autoCarry = 0
         setRewindY(s.rewindY)
       }
-    } else if (above <= 0 || scroller.scrollTop <= 0) {
+    } else if (above <= 0) {
       endRewind()
       dragTo(s.pointerY)
     }
   }
 
-  /** Leave rewinding in place: the bar settles on the nearest line and the box on a line too. */
+  /** Leave rewinding in place: the bar is shown at barY again, and the box settles on a line. */
   function endRewind() {
     const s = live.current
     if (s.rewindY === null) return
-    const y = s.rewindY
     s.rewindY = null
+    s.autoCarry = 0
     setRewindY(null)
-    moveBar(y)
     snapScroll()
   }
 
@@ -348,13 +351,21 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
 
     updateRewinding()
     if (s.rewindY !== null) {
-      s.rewindY = Math.max(0, s.rewindY - dragSpeed(pointerAboveBar()) * LINE_HEIGHT * (dt / 1000))
-      // Whole pixels for both, so the bar does not shimmer against the text as they move.
-      const top = Math.max(0, Math.round(s.rewindY - s.rewindOffset))
-      jumpScroll(top)
-      setRewindY(Math.round(s.rewindY))
-      moveBar(s.rewindY) // barY follows a line at a time, taking back the tokens below it
-      if (top === 0) updateRewinding() // the output fits now
+      // Take back whole lines as the pull's speed adds up to them; the box glides after each,
+      // and setScrollTop() keeps the bar shown in step with it.
+      s.autoCarry += dragSpeed(pointerAboveBar()) * (dt / 1000)
+      while (s.autoCarry >= 1 && s.barY > 0) {
+        const top = s.barY - LINE_HEIGHT - s.rewindOffset
+        if (top < 0) {
+          // The output fits in the box now: the bar goes back to following the pointer.
+          endRewind()
+          dragTo(s.pointerY)
+          return
+        }
+        s.autoCarry -= 1
+        moveBar(s.barY - LINE_HEIGHT)
+        glideTo(top)
+      }
       return
     }
 
@@ -414,7 +425,21 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     if (!scroller) return
     stopGlide()
     s.scrollPos = top
-    scroller.scrollTop = top
+    setScrollTop(scroller, top)
+  }
+
+  /**
+   * Put the box's scroll position at `pos`, in whole pixels; while rewinding in place, the bar
+   * is shown the same distance down, so it stays put on screen while the text moves.
+   */
+  function setScrollTop(scroller: HTMLElement, pos: number) {
+    const s = live.current
+    const px = Math.round(pos)
+    scroller.scrollTop = px
+    if (s.rewindY !== null) {
+      s.rewindY = Math.max(0, px + s.rewindOffset)
+      setRewindY(s.rewindY)
+    }
   }
 
   /** Glide to the line at `top`, from wherever the box is now or retargeting a glide under way. */
@@ -447,7 +472,7 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
       s.scrollPos = s.scrollTarget
       s.scrollTarget = null
     }
-    scroller.scrollTop = s.scrollPos
+    setScrollTop(scroller, s.scrollPos)
     if (s.scrollTarget !== null) s.scrollFrame = requestAnimationFrame(glideFrame)
   }
 
