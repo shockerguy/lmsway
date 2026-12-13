@@ -19,10 +19,13 @@ const LINE_HEIGHT = 27
 const BLANK_LINES = 1
 /** Pause after the last change to the prompt before it is sent to the server. */
 const PROMPT_DELAY_MS = 400
-/** Fastest the box scrolls while the bar is dragged past its edge, in pixels per frame. */
-const MAX_AUTOSCROLL = 12
-/** Pixels scrolled per frame for each pixel the pointer is past the edge. */
-const AUTOSCROLL_RATE = 0.1
+/** Lines per second the box scrolls while the bar is dragged far past its top or bottom edge. */
+const AUTOSCROLL_MAX_SPEED = 30
+/**
+ * Pixels past the edge at which that speed is reached. Below it the speed grows with the
+ * square of the distance, so a small overshoot creeps and a long pull races.
+ */
+const AUTOSCROLL_RAMP = 150
 /** Lines scrolled per wheel notch (100px of pixel delta), like vim's and most terminals' default. */
 const WHEEL_LINES = 3
 /**
@@ -96,6 +99,10 @@ interface Live {
   pointerY: number
   /** The pending auto-scroll animation frame, or 0. */
   frame: number
+  /** Time of the last auto-scroll frame, or 0 when it is not running. */
+  autoTime: number
+  /** Auto-scroll distance not yet scrolled because it is less than a pixel. */
+  autoCarry: number
   /** The line (in pixels) the box is gliding to, or null when it is not gliding. */
   scrollTarget: number | null
   /** Where the glide has got to; kept unrounded, since the browser may round scrollTop. */
@@ -127,6 +134,10 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
   const [barHeight, setBarHeight] = useState(0)
   const [maxY, setMaxY] = useState(Infinity)
   const [viewHeight, setViewHeight] = useState(0)
+  // The box's content never gets shorter than this (the bottom of the view when last set): if
+  // it did, the browser would scroll up to match, and while dragging that would move the text
+  // under the pointer and pull the bar up a line on every move.
+  const [trackFloor, setTrackFloor] = useState(0)
   const [dragging, setDragging] = useState(false)
 
   // Everything the socket, pointer and scroll handlers need to read or write synchronously.
@@ -142,6 +153,8 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     grab: null,
     pointerY: 0,
     frame: 0,
+    autoTime: 0,
+    autoCarry: 0,
     scrollTarget: null,
     scrollPos: 0,
     scrollTime: 0,
@@ -168,6 +181,7 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     setMaxY(max)
     const snapped = Math.min(Math.max(roundLine(y), 0), max)
     if (snapped === s.barY) return
+    holdView()
     s.barY = snapped
     setBarY(snapped)
     trim()
@@ -260,7 +274,7 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
   }
 
   /** While the pointer is past the top or bottom edge of the box, scroll it and take the bar along. */
-  function autoscroll() {
+  function autoscroll(now: number) {
     const s = live.current
     s.frame = 0
     const scroller = scrollRef.current
@@ -268,17 +282,39 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     const target = pointerToBar(s.pointerY)
     const { min, max } = visibleRange()
     const past = target > max ? target - max : target < min ? target - min : 0
-    if (past === 0) return
-    // Scrolling down goes no faster than the text arrives: the bar waits a line past its end.
-    const content = contentRef.current
-    if (past > 0 && content && s.barY >= roundLine(contentBottom(content)) + LINE_HEIGHT) {
-      s.frame = requestAnimationFrame(autoscroll)
+    if (past === 0) {
+      stopAutoscroll() // the next pointer move past the edge starts it again
       return
     }
-    const step = Math.sign(past) * Math.max(1, Math.min(MAX_AUTOSCROLL, Math.abs(past) * AUTOSCROLL_RATE))
+    const dt = s.autoTime ? Math.min(now - s.autoTime, 100) : 0
+    s.autoTime = now
+    s.frame = requestAnimationFrame(autoscroll)
+    // Scrolling down goes no faster than the text arrives: the bar waits a line past its end.
+    const content = contentRef.current
+    if (past > 0 && content && s.barY >= roundLine(contentBottom(content)) + LINE_HEIGHT) return
+
+    const ramp = Math.min(1, Math.abs(past) / AUTOSCROLL_RAMP)
+    if (Math.sign(past) !== Math.sign(s.autoCarry)) s.autoCarry = 0
+    s.autoCarry += Math.sign(past) * ramp * ramp * AUTOSCROLL_MAX_SPEED * LINE_HEIGHT * (dt / 1000)
+    const step = Math.trunc(s.autoCarry)
+    if (step === 0) return
+    s.autoCarry -= step
     jumpScroll(scroller.scrollTop + step)
     dragTo(s.pointerY)
-    s.frame = requestAnimationFrame(autoscroll)
+  }
+
+  function stopAutoscroll() {
+    const s = live.current
+    cancelAnimationFrame(s.frame)
+    s.frame = 0
+    s.autoTime = 0
+    s.autoCarry = 0
+  }
+
+  /** Keep the content at least tall enough for the box to stay scrolled where it is now. */
+  function holdView() {
+    const scroller = scrollRef.current
+    if (scroller) setTrackFloor(ceilLine(scroller.scrollTop + scroller.clientHeight))
   }
 
   /** Farthest the box can scroll, on a line. */
@@ -447,8 +483,11 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
   })
 
   const handleScrollEnd = useEffectEvent(() => {
+    if (live.current.grab !== null) return
     // After the scrollbar was dragged, settle on a line.
-    if (live.current.grab === null) snapScroll()
+    snapScroll()
+    // Blank space held below the bar that is now out of view can go.
+    if (live.current.scrollTarget === null) holdView()
   })
 
   useEffect(() => {
@@ -537,8 +576,7 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
   function handlePointerEnd() {
     const s = live.current
     s.grab = null
-    cancelAnimationFrame(s.frame)
-    s.frame = 0
+    stopAutoscroll()
     setDragging(false)
     snapScroll()
   }
@@ -566,7 +604,7 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
   const canDown = barY < maxY
   const lines = barY / LINE_HEIGHT
   // Room for the bar and the blank lines below it, plus one more line to scroll into while dragging.
-  const trackHeight = Math.max(viewHeight, ceilLine(barY + barHeight + (BLANK_LINES + 1) * LINE_HEIGHT))
+  const trackHeight = Math.max(viewHeight, trackFloor, ceilLine(barY + barHeight + (BLANK_LINES + 1) * LINE_HEIGHT))
 
   return (
     <div className="chat-output" ref={frameRef}>
