@@ -23,6 +23,13 @@ const PROMPT_DELAY_MS = 400
 const MAX_AUTOSCROLL = 12
 /** Pixels scrolled per frame for each pixel the pointer is past the edge. */
 const AUTOSCROLL_RATE = 0.1
+/** Lines scrolled per wheel notch (100px of pixel delta), like vim's and most terminals' default. */
+const WHEEL_LINES = 3
+/**
+ * Time constant of the scroll glide, in milliseconds: each frame closes the gap to the target
+ * line exponentially, so scrolling starts at full speed and eases into place (~95% in 3x this).
+ */
+const SCROLL_GLIDE_MS = 45
 
 /**
  * How far down the text must reach for the bar to sit at `barY`: one full line past it, so
@@ -45,8 +52,8 @@ function roundLine(y: number): number {
   return Math.round(y / LINE_HEIGHT) * LINE_HEIGHT
 }
 
-function scrollBehavior(): ScrollBehavior {
-  return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'
+function reducedMotion(): boolean {
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
 /** The token the server sends for a line break. */
@@ -89,8 +96,16 @@ interface Live {
   pointerY: number
   /** The pending auto-scroll animation frame, or 0. */
   frame: number
-  /** Where wheel scrolling is heading, before snapping to a line; null when it is not. */
-  wheelTarget: number | null
+  /** The line (in pixels) the box is gliding to, or null when it is not gliding. */
+  scrollTarget: number | null
+  /** Where the glide has got to; kept unrounded, since the browser may round scrollTop. */
+  scrollPos: number
+  /** Time of the glide's last frame. */
+  scrollTime: number
+  /** The pending glide animation frame, or 0. */
+  scrollFrame: number
+  /** Wheel movement, in lines, not yet added to the target because it is less than one line. */
+  wheelLines: number
   /** Bring the bar into view once it has been rendered at its new position. */
   reveal: boolean
 }
@@ -127,7 +142,11 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     grab: null,
     pointerY: 0,
     frame: 0,
-    wheelTarget: null,
+    scrollTarget: null,
+    scrollPos: 0,
+    scrollTime: 0,
+    scrollFrame: 0,
+    wheelLines: 0,
     reveal: false,
   })
   const frameRef = useRef<HTMLDivElement>(null)
@@ -215,11 +234,13 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
 
   // -- scrolling ---------------------------------------------------------------------------
 
-  /** Range of bar positions (snapped to lines) that are fully in view with the blank lines below. */
-  function visibleRange(): { min: number; max: number } {
+  /**
+   * Range of bar positions (snapped to lines) that are fully in view with the blank lines below,
+   * with the box scrolled to `top` (by default where it is now).
+   */
+  function visibleRange(top = scrollRef.current?.scrollTop ?? 0): { min: number; max: number } {
     const scroller = scrollRef.current
     if (!scroller) return { min: 0, max: 0 }
-    const top = scroller.scrollTop
     const min = ceilLine(top)
     const max = floorLine(top + scroller.clientHeight - live.current.barHeight - BLANK_LINES * LINE_HEIGHT)
     return { min, max: Math.max(min, max) }
@@ -255,18 +276,76 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
       return
     }
     const step = Math.sign(past) * Math.max(1, Math.min(MAX_AUTOSCROLL, Math.abs(past) * AUTOSCROLL_RATE))
-    scroller.scrollTop += step
+    jumpScroll(scroller.scrollTop + step)
     dragTo(s.pointerY)
     s.frame = requestAnimationFrame(autoscroll)
   }
 
-  /** Smoothly scroll to the line nearest the current position, if it is between lines. */
-  function snapScroll() {
+  /** Farthest the box can scroll, on a line. */
+  function maxScroll(scroller: HTMLElement): number {
+    return Math.max(0, floorLine(scroller.scrollHeight - scroller.clientHeight))
+  }
+
+  /** Stop gliding and forget any wheel movement still pending. */
+  function stopGlide() {
+    const s = live.current
+    cancelAnimationFrame(s.scrollFrame)
+    s.scrollFrame = 0
+    s.scrollTarget = null
+    s.wheelLines = 0
+  }
+
+  /** Scroll to `top` at once, cancelling any glide. */
+  function jumpScroll(top: number) {
+    const s = live.current
     const scroller = scrollRef.current
     if (!scroller) return
-    const max = scroller.scrollHeight - scroller.clientHeight
-    const top = Math.min(roundLine(scroller.scrollTop), floorLine(max))
-    if (Math.abs(top - scroller.scrollTop) > 0.5) scroller.scrollTo({ top, behavior: scrollBehavior() })
+    stopGlide()
+    s.scrollPos = top
+    scroller.scrollTop = top
+  }
+
+  /** Glide to the line at `top`, from wherever the box is now or retargeting a glide under way. */
+  function glideTo(top: number) {
+    const s = live.current
+    const scroller = scrollRef.current
+    if (!scroller) return
+    top = Math.min(Math.max(top, 0), maxScroll(scroller))
+    if (reducedMotion()) {
+      jumpScroll(top)
+      return
+    }
+    if (s.scrollTarget === null) {
+      s.scrollPos = scroller.scrollTop
+      s.scrollTime = performance.now()
+    }
+    s.scrollTarget = top
+    if (!s.scrollFrame) s.scrollFrame = requestAnimationFrame(glideFrame)
+  }
+
+  function glideFrame(now: number) {
+    const s = live.current
+    s.scrollFrame = 0
+    const scroller = scrollRef.current
+    if (!scroller || s.scrollTarget === null) return
+    const dt = Math.min(Math.max(now - s.scrollTime, 0), 100) // a stalled tab should not jump
+    s.scrollTime = now
+    s.scrollPos += (s.scrollTarget - s.scrollPos) * (1 - Math.exp(-dt / SCROLL_GLIDE_MS))
+    if (Math.abs(s.scrollTarget - s.scrollPos) < 0.5) {
+      s.scrollPos = s.scrollTarget
+      s.scrollTarget = null
+    }
+    scroller.scrollTop = s.scrollPos
+    if (s.scrollTarget !== null) s.scrollFrame = requestAnimationFrame(glideFrame)
+  }
+
+  /** Glide to the line nearest the current position, if the box is between lines and not already heading to one. */
+  function snapScroll() {
+    const s = live.current
+    const scroller = scrollRef.current
+    if (!scroller || s.scrollTarget !== null) return
+    const top = Math.min(roundLine(scroller.scrollTop), maxScroll(scroller))
+    if (Math.abs(top - scroller.scrollTop) > 0.5) glideTo(top)
   }
 
   /** Scroll so the bar, and the blank lines below it, are in view. */
@@ -274,11 +353,13 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     const s = live.current
     const scroller = scrollRef.current
     if (!scroller) return
-    const { min, max } = visibleRange()
-    let top = scroller.scrollTop
+    // Judge from where the box is heading, if it is gliding.
+    const from = s.scrollTarget ?? scroller.scrollTop
+    const { min, max } = visibleRange(from)
+    let top = from
     if (s.barY > max) top = ceilLine(s.barY + s.barHeight + BLANK_LINES * LINE_HEIGHT - scroller.clientHeight)
     else if (s.barY < min) top = floorLine(s.barY)
-    if (top !== scroller.scrollTop) scroller.scrollTo({ top, behavior: scrollBehavior() })
+    if (top !== from) glideTo(top)
   }
 
   // The functions below run from effects, so they are effect events: they always see the
@@ -342,18 +423,32 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     const scroller = scrollRef.current
     if (!scroller || e.ctrlKey || e.deltaY === 0) return // leave pinch-zoom and sideways scrolling be
     e.preventDefault()
-    const delta = e.deltaY * (e.deltaMode === 1 ? LINE_HEIGHT : e.deltaMode === 2 ? scroller.clientHeight : 1)
-    const max = scroller.scrollHeight - scroller.clientHeight
-    // Small trackpad deltas add up until they reach the next line.
-    s.wheelTarget = Math.min(Math.max((s.wheelTarget ?? scroller.scrollTop) + delta, 0), max)
-    scroller.scrollTo({ top: Math.min(roundLine(s.wheelTarget), floorLine(max)), behavior: scrollBehavior() })
+    // Firefox reports mouse wheels in lines; everything else is in pixels, 100 to a notch.
+    const lines =
+      e.deltaMode === 1 ? e.deltaY
+      : e.deltaMode === 2 ? e.deltaY * (scroller.clientHeight / LINE_HEIGHT)
+      : (e.deltaY / 100) * WHEEL_LINES
+    // Trackpads send many small deltas: they add up until they make a whole line. A change of
+    // direction drops whatever was left over the other way.
+    if (Math.sign(lines) !== Math.sign(s.wheelLines)) s.wheelLines = 0
+    s.wheelLines += lines
+    const whole = Math.trunc(s.wheelLines)
+    if (whole === 0) return
+    s.wheelLines -= whole
+    // Further notches move the target on from where the glide is heading, not from where it is.
+    glideTo((s.scrollTarget ?? roundLine(scroller.scrollTop)) + whole * LINE_HEIGHT)
+  })
+
+  const handleScroll = useEffectEvent(() => {
+    const s = live.current
+    const scroller = scrollRef.current
+    // Scrolled by something other than the glide (the scrollbar, most likely): let that win.
+    if (scroller && s.scrollTarget !== null && Math.abs(scroller.scrollTop - s.scrollPos) > 2) stopGlide()
   })
 
   const handleScrollEnd = useEffectEvent(() => {
-    const s = live.current
-    s.wheelTarget = null
     // After the scrollbar was dragged, settle on a line.
-    if (s.grab === null) snapScroll()
+    if (live.current.grab === null) snapScroll()
   })
 
   useEffect(() => {
@@ -380,25 +475,34 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     const scroller = scrollRef.current
     if (!scroller) return
     const onWheel = (e: WheelEvent) => handleWheel(e)
+    const onScrollEnd = () => handleScrollEnd()
     // Without scrollend support, treat a pause in scrolling as its end.
+    const hasScrollEnd = 'onscrollend' in window
     let timer = 0
     const onScroll = () => {
+      handleScroll()
+      if (hasScrollEnd) return
       window.clearTimeout(timer)
-      timer = window.setTimeout(() => handleScrollEnd(), 150)
+      timer = window.setTimeout(onScrollEnd, 150)
     }
-    const hasScrollEnd = 'onscrollend' in window
     scroller.addEventListener('wheel', onWheel, { passive: false }) // passive listeners cannot cancel the native scroll
-    if (hasScrollEnd) scroller.addEventListener('scrollend', handleScrollEnd)
-    else scroller.addEventListener('scroll', onScroll)
+    scroller.addEventListener('scroll', onScroll)
+    if (hasScrollEnd) scroller.addEventListener('scrollend', onScrollEnd)
     return () => {
       window.clearTimeout(timer)
       scroller.removeEventListener('wheel', onWheel)
-      scroller.removeEventListener('scrollend', handleScrollEnd)
       scroller.removeEventListener('scroll', onScroll)
+      scroller.removeEventListener('scrollend', onScrollEnd)
     }
   }, [])
 
-  useEffect(() => () => cancelAnimationFrame(live.current.frame), [])
+  useEffect(() => {
+    const s = live.current
+    return () => {
+      cancelAnimationFrame(s.frame)
+      cancelAnimationFrame(s.scrollFrame)
+    }
+  }, [])
 
   // A token landing on the current line does not change the text's height, so the
   // observer stays quiet; check after every render whether the text still falls short.
