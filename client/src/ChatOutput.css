@@ -113,8 +113,8 @@
   opacity: 1;
 }
 
-/* Rewinding in place moves the bar and the scroll position together, a line at a time: any
-   easing of the bar alone would make it wobble against the text. */
+/* Rewinding in place moves the bar and the scroll position together, every frame: easing the
+   bar or the text on top of that would make them lag and wobble against each other. */
 .chat-output-track[data-rewinding] {
   .chat-output-text {
     transition: none;

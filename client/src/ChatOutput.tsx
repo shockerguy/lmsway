@@ -103,8 +103,13 @@ interface Live {
   autoTime: number
   /** Auto-scroll distance not yet scrolled (or rewound) because it is less than a pixel (or line). */
   autoCarry: number
-  /** The drag is rewinding in place rather than moving the bar; see updateRewinding(). */
-  rewinding: boolean
+  /**
+   * While a drag rewinds in place (see updateRewinding()), where the bar is shown, in unrounded
+   * pixels: it glides up continuously while barY follows it a line at a time. Otherwise null.
+   */
+  rewindY: number | null
+  /** While rewinding in place, the bar's distance from the top of the view, which it keeps. */
+  rewindOffset: number
   /** The line (in pixels) the box is gliding to, or null when it is not gliding. */
   scrollTarget: number | null
   /** Where the glide has got to; kept unrounded, since the browser may round scrollTop. */
@@ -141,7 +146,7 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
   // under the pointer and pull the bar up a line on every move.
   const [trackFloor, setTrackFloor] = useState(0)
   const [dragging, setDragging] = useState(false)
-  const [rewinding, setRewinding] = useState(false)
+  const [rewindY, setRewindY] = useState<number | null>(null)
 
   // Everything the socket, pointer and scroll handlers need to read or write synchronously.
   // Only touched from event handlers, effects and observer callbacks, never during render.
@@ -158,7 +163,8 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     frame: 0,
     autoTime: 0,
     autoCarry: 0,
-    rewinding: false,
+    rewindY: null,
+    rewindOffset: 0,
     scrollTarget: null,
     scrollPos: 0,
     scrollTime: 0,
@@ -288,29 +294,47 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     const s = live.current
     const scroller = scrollRef.current
     if (!scroller || s.grab === null) return 0
-    return scroller.getBoundingClientRect().top + s.barY - scroller.scrollTop + s.grab - s.pointerY
+    const shown = s.rewindY ?? s.barY
+    return scroller.getBoundingClientRect().top + shown - scroller.scrollTop + s.grab - s.pointerY
   }
 
   /**
-   * Decide whether a drag rewinds in place: once the output reaches above the view, pulling the
+   * Decide whether a drag rewinds in place: while the output reaches above the view, pulling the
    * bar up keeps it where it is on screen and rewinds the text under it instead, so what is being
-   * taken back stays in view. That lasts until the pointer comes back down to the bar.
+   * taken back stays in view. That lasts until the pointer comes back down to the bar, or until
+   * the output fits in the box: from then on the bar simply follows the pointer again.
    */
   function updateRewinding() {
     const s = live.current
     const scroller = scrollRef.current
     if (!scroller) return
     const above = pointerAboveBar()
-    const rewinding = s.rewinding ? above > 0 : above > 0 && scroller.scrollTop > 0
-    if (rewinding === s.rewinding) return
-    s.rewinding = rewinding
-    s.autoCarry = 0
-    setRewinding(rewinding)
+    if (s.rewindY === null) {
+      if (above > 0 && scroller.scrollTop > 0) {
+        s.rewindY = s.barY
+        s.rewindOffset = s.barY - scroller.scrollTop
+        setRewindY(s.rewindY)
+      }
+    } else if (above <= 0 || scroller.scrollTop <= 0) {
+      endRewind()
+      dragTo(s.pointerY)
+    }
+  }
+
+  /** Leave rewinding in place: the bar settles on the nearest line and the box on a line too. */
+  function endRewind() {
+    const s = live.current
+    if (s.rewindY === null) return
+    const y = s.rewindY
+    s.rewindY = null
+    setRewindY(null)
+    moveBar(y)
+    snapScroll()
   }
 
   /**
-   * Runs every frame of a drag. While rewinding, takes back lines at a speed set by how far the
-   * pointer is above the bar, scrolling up with them so the bar stays put. Otherwise, while the
+   * Runs every frame of a drag. While rewinding, takes back text at a speed set by how far the
+   * pointer is above the bar, scrolling up with it so the bar stays put. Otherwise, while the
    * pointer is past the top or bottom edge of the box, scrolls it and takes the bar along.
    */
   function dragFrame(now: number) {
@@ -323,13 +347,14 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     s.frame = requestAnimationFrame(dragFrame)
 
     updateRewinding()
-    if (s.rewinding) {
-      s.autoCarry += dragSpeed(pointerAboveBar()) * LINE_HEIGHT * (dt / 1000)
-      while (s.autoCarry >= LINE_HEIGHT && s.barY > 0) {
-        s.autoCarry -= LINE_HEIGHT
-        moveBar(s.barY - LINE_HEIGHT)
-        jumpScroll(Math.max(0, scroller.scrollTop - LINE_HEIGHT))
-      }
+    if (s.rewindY !== null) {
+      s.rewindY = Math.max(0, s.rewindY - dragSpeed(pointerAboveBar()) * LINE_HEIGHT * (dt / 1000))
+      // Whole pixels for both, so the bar does not shimmer against the text as they move.
+      const top = Math.max(0, Math.round(s.rewindY - s.rewindOffset))
+      jumpScroll(top)
+      setRewindY(Math.round(s.rewindY))
+      moveBar(s.rewindY) // barY follows a line at a time, taking back the tokens below it
+      if (top === 0) updateRewinding() // the output fits now
       return
     }
 
@@ -359,8 +384,7 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     s.frame = 0
     s.autoTime = 0
     s.autoCarry = 0
-    s.rewinding = false
-    setRewinding(false)
+    endRewind()
   }
 
   /** Keep the content at least tall enough for the box to stay scrolled where it is now. */
@@ -623,7 +647,7 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     if (s.grab === null) return
     s.pointerY = e.clientY
     updateRewinding()
-    if (!s.rewinding) dragTo(e.clientY) // while rewinding, the drag frames move the bar
+    if (s.rewindY === null) dragTo(e.clientY) // while rewinding, the drag frames move the bar
   }
 
   function handlePointerEnd() {
@@ -662,8 +686,8 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
   return (
     <div className="chat-output" ref={frameRef}>
       <div className="chat-output-scroller" ref={scrollRef} style={{ height: viewHeight }}>
-        <div className="chat-output-track" style={{ height: trackHeight }} data-rewinding={rewinding || undefined}>
-          <div className="chat-output-text" style={{ height: barY }}>
+        <div className="chat-output-track" style={{ height: trackHeight }} data-rewinding={rewindY !== null || undefined}>
+          <div className="chat-output-text" style={{ height: rewindY ?? barY }}>
             <div className="chat-output-content" ref={contentRef} style={{ lineHeight: `${LINE_HEIGHT}px` }}>
               {tokens.map((token, i) =>
                 token === NEWLINE ? (
@@ -682,7 +706,7 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
           <div
             className="chat-output-bar"
             ref={barRef}
-            style={{ top: barY }}
+            style={{ top: rewindY ?? barY }}
             data-dragging={dragging || undefined}
             role="slider"
             tabIndex={0}
