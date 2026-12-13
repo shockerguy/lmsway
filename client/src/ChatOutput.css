@@ -9,20 +9,26 @@
   text-align: left;
 }
 
-/* Clipped to the bar's position, so it is always exactly as tall as the bar is low. */
+/* Clipped to the bar's position, so it shows exactly the lines above the bar. */
 .chat-output-text {
   overflow: hidden;
+  transition: height 0.1s ease-out;
 }
 
 .chat-output-content {
   color: var(--text-h);
-  line-height: 27px; /* fixed so the line boxes the bar is measured against are predictable */
+  /* line-height is set inline from LINE_HEIGHT in ChatOutput.tsx: the bar snaps to it */
   overflow-wrap: anywhere;
 }
 
 /* inline-block makes each token's box exactly one line tall, which the bar logic relies on */
 .chat-output-token {
   display: inline-block;
+}
+
+/* A line break: a block ends the current line (given a line's height when it leaves a blank one). */
+.chat-output-break {
+  display: block;
 }
 
 .chat-output-bar {
@@ -38,7 +44,7 @@
   cursor: ns-resize;
   touch-action: none; /* the drag is ours, not the browser's scroll */
   user-select: none;
-  transition: color 0.2s;
+  transition: color 0.2s, top 0.1s ease-out; /* glide between the lines it snaps to */
 
   &:hover,
   &:focus-visible,
@@ -72,6 +78,27 @@
   opacity: 0.5;
 }
 
+.chat-output-prompt {
+  max-width: 100%;
+  margin: 0;
+  overflow: hidden;
+  font-size: 13px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+
+  &[data-error] {
+    color: #d33;
+  }
+}
+
 .chat-output-bar:is(:hover, :focus-visible, [data-dragging]) .chat-output-rule {
   opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-output-text,
+  .chat-output-bar {
+    transition: none;
+  }
 }

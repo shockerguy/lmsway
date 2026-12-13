@@ -3,31 +3,43 @@
 
 Usage:
     python ./main.py
-        Start the websocket server on ws://localhost:8000. While a client is connected it
-        receives a small JSON ping every second: {"type": "ping", "seq": <n>, "ts": <unix time>}.
-        It also streams placeholder (Lorem ipsum) tokens on request; see handle_message().
+        Start the websocket server on ws://localhost:8000 and, in the background, llama-server
+        with Qwen4-35B-A3B (Q4_K_M GGUF) on the local GPU. Clients set a prompt and then pull
+        the model's response a few words at a time; see handle_message() for the protocol.
+        While a client is connected it also receives a small JSON ping every second:
+        {"type": "ping", "seq": <n>, "ts": <unix time>}.
+        If llama-server or the model is not installed (and LLAMA_SERVER_URL is not set), it
+        streams placeholder Lorem ipsum text instead, so the client can be developed without
+        a GPU.
 
     python ./main.py "<input string>"
-        Generate a response from Qwen4-35B-A3B (Q4_K_M GGUF) on the local GPU via llama.cpp.
+        Generate a response from Qwen4-35B-A3B on the local GPU via llama.cpp and print it.
 
 Optional environment variables (also read from the repo-root .env):
-    SERVER_ADDRESS   interface the websocket server binds to (default localhost)
-    PORT             websocket server port (default 8000)
-    QWEN_REASONING   off | low (default) | high | xhigh   -- thinking effort
-    QWEN_MAX_TOKENS  max tokens to generate (default 4096, or 32768 when thinking)
+    SERVER_ADDRESS    interface the websocket server binds to (default localhost)
+    PORT              websocket server port (default 8000)
+    LLAMA_SERVER_URL  use an already running llama-server at this URL instead of starting one
+    QWEN_REASONING    off | low | high | xhigh  -- thinking effort. Defaults to low for the
+                      command line and off for the websocket, where the raw stream is shown
+                      as it is generated and thinking would fill the output with reasoning.
+    QWEN_MAX_TOKENS   max tokens to generate (default 4096, or 32768 when thinking); for the
+                      websocket it caps the words of a response, which is roughly the same
 """
 import asyncio
 import glob
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+from collections.abc import AsyncIterator
 
+import httpx
 from dotenv import load_dotenv
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
@@ -42,7 +54,11 @@ WS_HOST = os.environ.get("SERVER_ADDRESS") or "localhost"
 WS_PORT = int(os.environ.get("PORT") or 8000)
 PING_INTERVAL_S = 1.0
 
-# Placeholder output streamed to the client until the real model is wired into the websocket.
+MAX_QUOTA = 64  # most words a client can have outstanding at once
+LOOKAHEAD = 16  # words generated ahead of what the client asked for, so dragging feels instant
+RETRY_DELAY_S = 2.0  # pause before retrying a generation request that broke off
+
+# Placeholder output streamed when no model is available.
 PLACEHOLDER_TEXT = (
     "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut "
     "labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco "
@@ -58,10 +74,7 @@ PLACEHOLDER_TEXT = (
     "voluptatem. Ut enim ad minima veniam, quis nostrum exercitationem ullam corporis suscipit "
     "laboriosam, nisi ut aliquid ex ea commodi consequatur."
 )
-# Words, each keeping its leading space, so joining the tokens reproduces the text.
-TOKENS = re.findall(r"\s*\S+", PLACEHOLDER_TEXT)
-TOKEN_DELAY_S = 0.04  # pause between tokens so the text visibly streams
-MAX_QUOTA = 64  # most tokens a client can have outstanding at once
+PLACEHOLDER_DELAY_S = 0.04  # pause between placeholder words so the text visibly streams
 
 SERVER_BIN = os.path.join(ROOT, "llama.cpp", "bin", "llama-server")
 MODEL_GLOB = os.path.join(ROOT, "models", "Qwen4-35B-A3B-GGUF", "Qwen4-35B-A3B-Q4_K_M-00001-of-*.gguf")
@@ -74,6 +87,38 @@ SAMPLING = {
     "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0},
     "non_thinking": {"temperature": 0.8, "top_p": 0.90, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5},
 }
+
+# What the client receives as one "token": a word with its leading spaces, or a single newline.
+# Model tokens are often pieces of words, and the client lays out every token as an unbreakable
+# box, so they are merged into words first.
+WORD_RE = re.compile(r"\n|[^\S\n]*\S+|[^\S\n]+")
+
+
+def split_words(text: str, final: bool) -> tuple[list[str], str]:
+    """Split `text` into complete words and the rest, which may still grow.
+
+    The last word is only complete once something follows it (or `final` is set), because
+    the next model token may continue it; a newline is always complete.
+    """
+    words = WORD_RE.findall(text)
+    if final or not words or words[-1] == "\n":
+        return words, ""
+    return words[:-1], words[-1]
+
+
+def reasoning_settings(default_effort: str) -> tuple[str, bool]:
+    effort = (os.environ.get("QWEN_REASONING") or default_effort).lower()
+    return effort, effort != "off"
+
+
+def max_tokens(thinking: bool) -> int:
+    return int(os.environ.get("QWEN_MAX_TOKENS") or (32768 if thinking else 4096))
+
+
+def template_kwargs(effort: str, thinking: bool) -> dict:
+    # llama-server injects enable_thinking=true by default; the template rejects that
+    # alongside reasoning_effort=off, so always send both consistently.
+    return {"reasoning_effort": effort, "enable_thinking": thinking}
 
 
 def free_port() -> int:
@@ -89,40 +134,352 @@ def http(url: str, payload: dict | None = None, timeout: float = 5):
         return json.loads(resp.read() or b"{}")
 
 
+def log_tail() -> str:
+    if not os.path.exists(LOG_FILE):
+        return ""
+    with open(LOG_FILE, errors="replace") as f:
+        tail = f.readlines()[-20:]
+    return f"--- last lines of {LOG_FILE} ---\n" + "".join(tail)
+
+
 def fail(msg: str):
     print(f"error: {msg}", file=sys.stderr)
-    if os.path.exists(LOG_FILE):
-        with open(LOG_FILE, errors="replace") as f:
-            tail = f.readlines()[-20:]
-        print(f"--- last lines of {LOG_FILE} ---\n" + "".join(tail), file=sys.stderr)
+    print(log_tail(), file=sys.stderr, end="")
     sys.exit(1)
 
 
-class TokenSession:
-    """Per-connection state of the placeholder token stream.
+def find_model() -> str | None:
+    """First shard of the model, or None if llama-server or the model is not installed."""
+    shards = sorted(glob.glob(MODEL_GLOB))
+    if not shards or not os.path.exists(SERVER_BIN):
+        return None
+    return shards[0]
 
-    `epoch` is chosen by the client and bumped on every rewind; every message the server
-    sends carries it, so the client can discard tokens that were already in flight when it
-    rewound. `quota` is how many more tokens the client has asked for.
+
+def spawn_llama_server(model: str, port: int) -> subprocess.Popen:
+    cmd = [
+        SERVER_BIN,
+        "-m", model,              # llama.cpp picks up the remaining shards automatically
+        "-ngl", "999",            # offload every layer to the GPU
+        "-c", str(CONTEXT_SIZE),
+        "--host", "127.0.0.1",
+        "--port", str(port),
+    ]
+    with open(LOG_FILE, "w") as log:
+        return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+
+
+def stop_process(process: subprocess.Popen):
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        process.kill()
+
+
+class GenerationError(Exception):
+    """Generation cannot go on for this prompt; the message is shown to the client."""
+
+
+class LlamaBackend:
+    """Streams completions from llama-server, starting it first unless given a URL."""
+
+    def __init__(self, url: str | None = None, model: str | None = None):
+        self.model = model
+        self.process: subprocess.Popen | None = None
+        self.base = url.rstrip("/") if url else f"http://127.0.0.1:{free_port()}"
+        self.ready = asyncio.Event()
+        self.error: str | None = None  # set if llama-server failed to start
+        self.client = httpx.AsyncClient(base_url=self.base, timeout=httpx.Timeout(600, connect=5))
+        self.effort, self.thinking = reasoning_settings("off")
+        self.sampling = SAMPLING["thinking" if self.thinking else "non_thinking"]
+        self.max_words = max_tokens(self.thinking)
+        self.prompt_ids: dict[str, list] = {}  # templated and tokenized prompts, by prompt text
+
+    def describe(self) -> str:
+        return f"llama-server at {self.base}" + (f" ({os.path.basename(self.model)})" if self.model else "")
+
+    async def start(self):
+        """Start llama-server if we own it and wait until it has loaded the model."""
+        if self.model:
+            self.process = spawn_llama_server(self.model, int(self.base.rsplit(":", 1)[1]))
+        deadline = time.monotonic() + LOAD_TIMEOUT_S
+        while True:
+            if self.process and self.process.poll() is not None:
+                self.error = f"llama-server exited with code {self.process.returncode} while loading"
+                break
+            try:
+                if (await self.client.get("/health", timeout=2)).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                pass
+            if time.monotonic() > deadline:
+                self.error = "timed out waiting for the model to load"
+                break
+            await asyncio.sleep(0.5)
+        if self.error:
+            print(f"error: {self.error}\n{log_tail()}", file=sys.stderr, flush=True)
+        else:
+            print(f"model ready: {self.describe()}", flush=True)
+        self.ready.set()
+
+    async def close(self):
+        if self.process:
+            await asyncio.to_thread(stop_process, self.process)
+        await self.client.aclose()
+
+    async def _post(self, path: str, payload: dict) -> dict:
+        response = await self.client.post(path, json=payload)
+        if response.status_code != 200:
+            raise GenerationError(f"{path} failed: HTTP {response.status_code}: {response.text[:500]}")
+        return response.json()
+
+    async def _prompt_ids(self, prompt: str) -> list:
+        """The prompt run through the chat template, as token ids (cached per prompt)."""
+        if prompt not in self.prompt_ids:
+            templated = await self._post("/apply-template", {
+                "messages": [{"role": "user", "content": prompt}],
+                "chat_template_kwargs": template_kwargs(self.effort, self.thinking),
+            })
+            # Tokenized here so the template's special tokens are parsed as such.
+            tokenized = await self._post("/tokenize", {
+                "content": templated["prompt"], "add_special": True, "parse_special": True,
+            })
+            if len(self.prompt_ids) > 256:
+                self.prompt_ids.clear()
+            self.prompt_ids[prompt] = tokenized["tokens"]
+        return self.prompt_ids[prompt]
+
+    async def stream(self, prompt: str, generated: str, n_predict: int) -> AsyncIterator[tuple[str, bool]]:
+        """Continue the response to `prompt` after the text `generated`.
+
+        Yields (text, stopped) per model token. Closing the generator early closes the HTTP
+        stream, which makes llama-server drop the request.
+        """
+        await self.ready.wait()
+        if self.error:
+            raise GenerationError(self.error)
+        prompt_ids = await self._prompt_ids(prompt)
+        # The response so far goes back as text: stream chunks lose the ids of tokens that end
+        # inside a multi-byte character, so exact ids are not available. cache_prompt keeps the
+        # re-tokenized text cheap; only tokens that tokenize differently are evaluated again.
+        request = {
+            "prompt": [*prompt_ids, generated] if generated else prompt_ids,
+            "n_predict": n_predict,
+            "stream": True,
+            "cache_prompt": True,
+            **self.sampling,
+        }
+        async with self.client.stream("POST", "/completion", json=request) as response:
+            if response.status_code != 200:
+                body = (await response.aread()).decode(errors="replace")
+                raise GenerationError(f"/completion failed: HTTP {response.status_code}: {body[:500]}")
+            async for line in response.aiter_lines():
+                if line.startswith("error:"):
+                    raise GenerationError(f"/completion failed: {line[6:].strip()[:500]}")
+                if not line.startswith("data:"):
+                    continue  # blank separators and SSE comments (keep-alive pings)
+                try:
+                    chunk = json.loads(line[5:])
+                except ValueError:
+                    continue
+                if "error" in chunk:
+                    raise GenerationError(f"/completion failed: {json.dumps(chunk['error'])[:500]}")
+                stopped = bool(chunk.get("stop"))
+                yield chunk.get("content") or "", stopped
+                if stopped:
+                    return
+
+
+class PlaceholderBackend:
+    """Streams Lorem ipsum, whatever the prompt, when no model is available."""
+
+    max_words = len(WORD_RE.findall(PLACEHOLDER_TEXT))
+
+    def describe(self) -> str:
+        return "placeholder text (no model)"
+
+    async def start(self):
+        pass
+
+    async def close(self):
+        pass
+
+    async def stream(self, prompt: str, generated: str, n_predict: int) -> AsyncIterator[tuple[str, bool]]:
+        rest = PLACEHOLDER_TEXT[len(generated):] if PLACEHOLDER_TEXT.startswith(generated) else ""
+        pieces = re.findall(r"\s*\S+", rest)
+        for i, piece in enumerate(pieces[:n_predict]):
+            await asyncio.sleep(PLACEHOLDER_DELAY_S)
+            yield piece, i == len(pieces) - 1
+        if not pieces:
+            yield "", True
+
+
+Backend = LlamaBackend | PlaceholderBackend
+
+
+class Session:
+    """Per-connection generation state.
+
+    `epoch` is chosen by the client and bumped on every rewind or new prompt; every message
+    the server sends carries it, so the client can discard words that were already in flight.
+    `words` holds the response so far: the first `sent` of them are with the client, the rest
+    were generated ahead. `pending` is the start of a word that the model may still continue.
     """
 
-    def __init__(self):
+    def __init__(self, ws: ServerConnection, backend: Backend):
+        self.ws = ws
+        self.backend = backend
         self.epoch = 0
-        self.pos = 0  # index of the next token to send
-        self.quota = 0
+        self.prompt: str | None = None
+        self.words: list[str] = []
+        self.sent = 0
+        self.pending = ""
+        self.done = False  # the model has finished: `words` is the whole response
+        self.quota = 0  # words the client has asked for and not yet received
+        self.asked = False  # the client has asked for words since the last reset
+        self.end_sent = False  # the end of the response was sent since the last reset
         self.wake = asyncio.Event()
+        self.producer: asyncio.Task | None = None
+
+    # -- client messages ---------------------------------------------------------------
+
+    def reset(self, epoch: int, keep: int):
+        """Start over under `epoch`, keeping the first `keep` words the client already has."""
+        self.stop_producer()
+        self.epoch = epoch
+        del self.words[max(0, min(keep, self.sent)):]
+        self.sent = len(self.words)
+        self.pending = ""
+        self.done = False
+        self.quota = 0
+        self.asked = False
+        self.end_sent = False
+
+    def set_prompt(self, epoch: int, prompt: str, words: list[str]):
+        self.reset(epoch, 0)
+        self.prompt = prompt or None
+        self.words = words if self.prompt else []
+        self.sent = len(self.words)
+
+    def request(self, epoch: int, count: int):
+        if epoch != self.epoch or count <= 0:
+            return
+        self.quota = min(self.quota + count, MAX_QUOTA)
+        self.asked = True
+        self.wake.set()
+
+    # -- generation --------------------------------------------------------------------
+
+    def stop_producer(self):
+        if self.producer and not self.producer.done():
+            self.producer.cancel()
+        self.producer = None
+
+    def wants_more(self) -> bool:
+        return (
+            self.prompt is not None
+            and self.asked
+            and not self.done
+            and len(self.words) - self.sent < LOOKAHEAD
+        )
+
+    def start_producer(self):
+        if self.wants_more() and (self.producer is None or self.producer.done()):
+            self.producer = asyncio.create_task(self.produce(self.epoch))
+
+    def finish(self):
+        self.words.extend(split_words(self.pending, final=True)[0])
+        self.pending = ""
+        self.done = True
+
+    async def produce(self, epoch: int):
+        """Generate words ahead of the client until LOOKAHEAD are buffered or the model ends."""
+        while self.epoch == epoch and self.wants_more():
+            budget = self.backend.max_words - len(self.words)
+            if budget <= 0:
+                self.finish()
+                break
+            generated = "".join(self.words) + self.pending
+            progressed = False
+            try:
+                stream = self.backend.stream(self.prompt, generated, budget)
+                try:
+                    async for text, stopped in stream:
+                        progressed = True
+                        words, self.pending = split_words(self.pending + text, final=False)
+                        self.words.extend(words)
+                        if stopped:
+                            self.finish()
+                        if words or stopped:
+                            self.wake.set()
+                        if stopped or len(self.words) - self.sent >= LOOKAHEAD:
+                            break
+                finally:
+                    await stream.aclose()  # closes the HTTP stream, so llama-server stops
+            except GenerationError as e:
+                print(f"generation failed: {e}", file=sys.stderr, flush=True)
+                await self.send({"type": "error", "epoch": epoch, "message": str(e)})
+                self.finish()  # stay quiet until the client rewinds or sets a new prompt
+                self.wake.set()
+                break
+            except httpx.HTTPError as e:
+                print(f"generation request broke off ({e!r}); retrying", file=sys.stderr, flush=True)
+                await asyncio.sleep(RETRY_DELAY_S)
+                continue
+            if not progressed and not self.done:
+                await asyncio.sleep(RETRY_DELAY_S)  # an empty stream: do not spin on it
+
+    async def send(self, message: dict):
+        try:
+            await self.ws.send(json.dumps(message))
+        except ConnectionClosed:
+            pass
+
+    async def deliver(self):
+        """Send buffered words while the client is owed some, and the end once there are none."""
+        while True:
+            await self.wake.wait()
+            self.wake.clear()
+            self.start_producer()
+            while self.quota > 0 and self.sent < len(self.words):
+                index = self.sent
+                self.sent += 1
+                self.quota -= 1
+                await self.ws.send(json.dumps(
+                    {"type": "token", "epoch": self.epoch, "index": index, "text": self.words[index]}
+                ))
+                self.start_producer()  # the lookahead buffer has room again
+            # Once the client has the last word, tell it so right away rather than on its next
+            # request; and answer any request made after that (or without a prompt) the same way.
+            finished = self.done or self.prompt is None
+            if finished and self.sent == len(self.words) and (self.quota > 0 or (self.asked and not self.end_sent)):
+                self.quota = 0
+                self.end_sent = True
+                await self.ws.send(json.dumps({"type": "end", "epoch": self.epoch, "length": len(self.words)}))
 
 
 def is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def handle_message(session: TokenSession, raw: str | bytes):
+def handle_message(session: Session, raw: str | bytes):
     """Apply one client message to the session.
 
-    {"type": "rewind", "epoch": e, "length": k}  continue from token k under epoch e,
-                                                 cancelling anything still owed
-    {"type": "generate", "epoch": e, "count": n} stream n more tokens (ignored if e is stale)
+    {"type": "prompt", "epoch": e, "text": p, "tokens": [...]}
+        respond to prompt p under epoch e; `tokens` (optional) are words of the response the
+        client already holds, e.g. after reconnecting, and generation continues after them
+    {"type": "rewind", "epoch": e, "length": k}
+        keep the first k words, cancel anything still owed and continue under epoch e; the
+        words after k are generated afresh
+    {"type": "generate", "epoch": e, "count": n}
+        stream n more words (ignored if e is stale)
+
+    The server replies with {"type": "token", "epoch", "index", "text"} per word,
+    {"type": "end", "epoch", "length"} once the response is complete, and
+    {"type": "error", "epoch", "message"} if generation failed.
     """
     try:
         msg = json.loads(raw)
@@ -131,14 +488,16 @@ def handle_message(session: TokenSession, raw: str | bytes):
     if not isinstance(msg, dict) or not is_int(msg.get("epoch")):
         return
 
-    if msg.get("type") == "rewind" and is_int(msg.get("length")):
-        session.epoch = msg["epoch"]
-        session.pos = max(0, min(msg["length"], len(TOKENS)))
-        session.quota = 0
-    elif msg.get("type") == "generate" and is_int(msg.get("count")):
-        if msg["epoch"] == session.epoch and msg["count"] > 0:
-            session.quota = min(session.quota + msg["count"], MAX_QUOTA)
-            session.wake.set()
+    kind = msg.get("type")
+    if kind == "prompt" and isinstance(msg.get("text"), str):
+        words = msg.get("tokens")
+        if not (isinstance(words, list) and all(isinstance(w, str) for w in words)):
+            words = []
+        session.set_prompt(msg["epoch"], msg["text"].strip(), words)
+    elif kind == "rewind" and is_int(msg.get("length")):
+        session.reset(msg["epoch"], msg["length"])
+    elif kind == "generate" and is_int(msg.get("count")):
+        session.request(msg["epoch"], msg["count"])
 
 
 async def ping_loop(ws: ServerConnection):
@@ -153,82 +512,77 @@ async def ping_loop(ws: ServerConnection):
         pass
 
 
-async def stream_tokens(ws: ServerConnection, session: TokenSession):
-    """Send placeholder tokens one at a time for as long as the client is owed some."""
-    end_message = {"type": "end", "length": len(TOKENS)}
+async def deliver_loop(session: Session):
     try:
-        while True:
-            await session.wake.wait()
-            if session.quota <= 0:
-                session.wake.clear()
-                continue
-
-            epoch = session.epoch
-            if session.pos >= len(TOKENS):
-                session.quota = 0
-                await ws.send(json.dumps({**end_message, "epoch": epoch}))
-                continue
-
-            index = session.pos
-            session.pos += 1
-            session.quota -= 1
-            await ws.send(json.dumps({"type": "token", "epoch": epoch, "index": index, "text": TOKENS[index]}))
-            if session.pos >= len(TOKENS) and session.epoch == epoch:
-                # That was the last token: tell the client now instead of on its next request.
-                session.quota = 0
-                await ws.send(json.dumps({**end_message, "epoch": epoch}))
-            await asyncio.sleep(TOKEN_DELAY_S)
+        await session.deliver()
     except ConnectionClosed:
         pass
 
 
-async def handle_client(ws: ServerConnection):
-    peer = ws.remote_address
-    print(f"client connected: {peer}", flush=True)
-    session = TokenSession()
-    tasks = [asyncio.create_task(ping_loop(ws)), asyncio.create_task(stream_tokens(ws, session))]
-    try:
-        async for raw in ws:
-            handle_message(session, raw)
-    except ConnectionClosed:
-        pass
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        print(f"client disconnected: {peer}", flush=True)
+def make_handler(backend: Backend):
+    async def handle_client(ws: ServerConnection):
+        peer = ws.remote_address
+        print(f"client connected: {peer}", flush=True)
+        session = Session(ws, backend)
+        tasks = [asyncio.create_task(ping_loop(ws)), asyncio.create_task(deliver_loop(session))]
+        try:
+            async for raw in ws:
+                handle_message(session, raw)
+        except ConnectionClosed:
+            pass
+        finally:
+            session.stop_producer()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            print(f"client disconnected: {peer}", flush=True)
+
+    return handle_client
+
+
+def make_backend() -> Backend:
+    url = os.environ.get("LLAMA_SERVER_URL")
+    if url:
+        return LlamaBackend(url=url)
+    model = find_model()
+    if model:
+        return LlamaBackend(model=model)
+    print(
+        f"warning: llama-server ({SERVER_BIN}) or the model ({MODEL_GLOB}) not found; "
+        "streaming placeholder text instead (run ./init.sh and download the model)",
+        file=sys.stderr, flush=True,
+    )
+    return PlaceholderBackend()
 
 
 async def serve_websocket():
-    async with serve(handle_client, WS_HOST, WS_PORT) as server:
-        print(f"websocket server listening on ws://{WS_HOST}:{WS_PORT}", flush=True)
-        await server.serve_forever()
+    backend = make_backend()
+    stop = asyncio.get_running_loop().create_future()
+    if sys.platform != "win32":
+        # A service manager stops us with SIGTERM: shut down cleanly so llama-server goes too.
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.cancel)
+    loader = asyncio.create_task(backend.start())
+    try:
+        async with serve(make_handler(backend), WS_HOST, WS_PORT):
+            print(f"websocket server listening on ws://{WS_HOST}:{WS_PORT}; generating with {backend.describe()}", flush=True)
+            await stop
+    except asyncio.CancelledError:
+        pass
+    finally:
+        loader.cancel()
+        await asyncio.gather(loader, return_exceptions=True)
+        await backend.close()
 
 
 def generate(prompt: str):
-    shards = sorted(glob.glob(MODEL_GLOB))
-    if not shards:
-        fail(f"model not found (expected {MODEL_GLOB})")
-    if not os.path.exists(SERVER_BIN):
-        fail(f"llama-server not found at {SERVER_BIN}")
+    model = find_model()
+    if not model:
+        fail(f"llama-server ({SERVER_BIN}) or the model ({MODEL_GLOB}) not found")
 
-    effort = os.environ.get("QWEN_REASONING", "low").lower()
-    thinking = effort != "off"
-    max_tokens = int(os.environ.get("QWEN_MAX_TOKENS", 32768 if thinking else 4096))
-
+    effort, thinking = reasoning_settings("low")
     port = free_port()
     base = f"http://127.0.0.1:{port}"
-    cmd = [
-        SERVER_BIN,
-        "-m", shards[0],          # llama.cpp picks up the remaining shards automatically
-        "-ngl", "999",            # offload every layer to the GPU
-        "-c", str(CONTEXT_SIZE),
-        "--host", "127.0.0.1",
-        "--port", str(port),
-    ]
-
-    with open(LOG_FILE, "w") as log:
-        server = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+    server = spawn_llama_server(model, port)
     try:
         # Wait for the model to load (/health returns 503 while loading, 200 when ready).
         deadline = time.time() + LOAD_TIMEOUT_S
@@ -246,10 +600,8 @@ def generate(prompt: str):
 
         request = {
             "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": max_tokens,
-            # llama-server injects enable_thinking=true by default; the template rejects that
-            # alongside reasoning_effort=off, so always send both consistently.
-            "chat_template_kwargs": {"reasoning_effort": effort, "enable_thinking": thinking},
+            "max_tokens": max_tokens(thinking),
+            "chat_template_kwargs": template_kwargs(effort, thinking),
             **SAMPLING["thinking" if thinking else "non_thinking"],
         }
         try:
@@ -259,11 +611,7 @@ def generate(prompt: str):
 
         print(result["choices"][0]["message"].get("content", "").strip())
     finally:
-        server.terminate()
-        try:
-            server.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            server.kill()
+        stop_process(server)
 
 
 def main():

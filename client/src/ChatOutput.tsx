@@ -12,8 +12,29 @@ import './ChatOutput.css'
 
 /** Tokens requested from the server at a time while the text is catching up with the bar. */
 const BATCH_SIZE = 4
-/** Pixels the bar moves per arrow-key press (about one line of text). */
-const KEY_STEP = 27
+/** Height of one line of output, in pixels. The bar only ever stops on a multiple of it. */
+const LINE_HEIGHT = 27
+
+/**
+ * How far down the text must reach for the bar to sit at `barY`: one full line past it, so
+ * the next line is already complete when the bar is dragged down onto it. At the top no
+ * text is wanted at all.
+ */
+function reach(barY: number): number {
+  return barY > 0 ? barY + LINE_HEIGHT : 0
+}
+
+/** The token the server sends for a line break. */
+const NEWLINE = '\n'
+
+/**
+ * Epochs are shared by every ChatOutput on the page: a new one (one per prompt) must not reuse
+ * an epoch of the last, or tokens of the old response still in flight would be accepted.
+ */
+let lastEpoch = 0
+function nextEpoch(): number {
+  return ++lastEpoch
+}
 
 /** Bottom edge of the last token, measured from the top of `content`. */
 function contentBottom(content: HTMLElement): number {
@@ -31,22 +52,25 @@ interface Live {
   outstanding: number
   /** True once the server has sent its ending token. */
   ended: boolean
-  /** Top of the bar, in pixels from the top of the output area. */
+  /** Top of the bar, in pixels from the top of the output area; a multiple of LINE_HEIGHT. */
   barY: number
   /** Pointer offset inside the bar while it is being dragged, otherwise null. */
   grab: number | null
 }
 
 /**
- * Streamed model output with a draggable bar under it.
+ * Streamed model output for `prompt` with a draggable bar under it. Mount a new one for each
+ * prompt; with an empty prompt it stays empty.
  *
- * The text above the bar is exactly as tall as the bar's position. Dragging the bar down
- * asks the server for more tokens until the text reaches it (unless the server has sent
- * its ending token); dragging it up rewinds the server and drops the tokens below it.
+ * The bar snaps to lines: the text above it is always a whole number of lines tall. Dragging
+ * the bar down asks the server for more tokens until the text fills those lines plus one
+ * hidden line below (unless the server has sent its ending token); dragging it up rewinds the
+ * server and drops the tokens below that.
  */
-export default function ChatOutput({ socket }: { socket: ServerSocket }) {
+export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; prompt: string }) {
   const [tokens, setTokens] = useState<string[]>([])
   const [ended, setEnded] = useState(false)
+  const [error, setError] = useState<string | null>(null)
   const [barY, setBarY] = useState(0)
   const [maxY, setMaxY] = useState(0)
   const [dragging, setDragging] = useState(false)
@@ -58,29 +82,34 @@ export default function ChatOutput({ socket }: { socket: ServerSocket }) {
   const barRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
 
-  /** Farthest the bar can go: the bottom of the output area, or the end of the text once it has ended. */
+  /**
+   * Farthest the bar can go, snapped to a line: the last whole line that fits in the output
+   * area, or the last line of text once the server has ended.
+   */
   function limit(): number {
     const output = outputRef.current
     const bar = barRef.current
     const content = contentRef.current
     if (!output || !bar || !content) return 0
-    let max = output.clientHeight - bar.offsetHeight
-    if (live.current.ended) max = Math.min(max, contentBottom(content))
-    return Math.max(0, max)
+    let lines = Math.floor((output.clientHeight - bar.offsetHeight) / LINE_HEIGHT)
+    if (live.current.ended) lines = Math.min(lines, Math.round(contentBottom(content) / LINE_HEIGHT))
+    return Math.max(0, lines) * LINE_HEIGHT
   }
 
-  /** Move the bar (clamped), drop tokens that fell below it and request any it now needs. */
+  /** Snap the bar to the line nearest `y`, drop tokens it no longer needs and request any it does. */
   function moveBar(y: number) {
     const s = live.current
     const max = limit()
-    s.barY = Math.min(Math.max(y, 0), max)
-    setBarY(s.barY)
     setMaxY(max)
+    const snapped = Math.min(Math.max(Math.round(y / LINE_HEIGHT) * LINE_HEIGHT, 0), max)
+    if (snapped === s.barY) return
+    s.barY = snapped
+    setBarY(snapped)
     trim()
     pump()
   }
 
-  /** Rewind the server and forget every token that lies entirely below the bar. */
+  /** Rewind the server and forget every token on a line past what the bar needs. */
   function trim() {
     const s = live.current
     const content = contentRef.current
@@ -88,14 +117,17 @@ export default function ChatOutput({ socket }: { socket: ServerSocket }) {
     const origin = content.getBoundingClientRect().top
     const rendered = content.children
     let keep = rendered.length
-    while (keep > 0 && rendered[keep - 1].getBoundingClientRect().top - origin >= s.barY) keep--
+    // Token tops sit on multiples of LINE_HEIGHT; compare half a line out to absorb rounding.
+    const cutoff = reach(s.barY) - LINE_HEIGHT / 2
+    while (keep > 0 && rendered[keep - 1].getBoundingClientRect().top - origin >= cutoff) keep--
     if (keep === rendered.length) return
 
-    s.epoch++
+    s.epoch = nextEpoch()
     s.outstanding = 0
     s.ended = false
     s.tokens = s.tokens.slice(0, keep)
     setEnded(false)
+    setError(null)
     setTokens(s.tokens)
     socket.send({ type: 'rewind', epoch: s.epoch, length: keep })
   }
@@ -111,28 +143,28 @@ export default function ChatOutput({ socket }: { socket: ServerSocket }) {
     }
   }
 
-  /** If the text stops short of the bar, ask the server for more. */
+  /** If the text stops short of what the bar needs, ask the server for more. */
   function pump() {
     const s = live.current
     const content = contentRef.current
-    if (!content || s.ended || s.outstanding > 0 || !socket.isOpen) return
+    if (!content || !prompt || s.ended || s.outstanding > 0 || !socket.isOpen) return
     // Wait until the tokens we hold are on screen, otherwise the measurement is stale.
     if (content.children.length !== s.tokens.length) return
-    if (contentBottom(content) >= s.barY) return
+    if (contentBottom(content) >= reach(s.barY) - LINE_HEIGHT / 2) return
     if (socket.send({ type: 'generate', epoch: s.epoch, count: BATCH_SIZE })) s.outstanding = BATCH_SIZE
   }
 
   // The functions below run from effects, so they are effect events: they always see the
   // latest render without making the effects re-subscribe.
 
-  const handleOpen = useEffectEvent(() => {
-    // A new connection has a fresh server session; tell it how much text we already hold.
+  const handleStart = useEffectEvent(() => {
+    // Give the server our prompt. After a reconnect its session is fresh, so also hand it the
+    // response we already hold: it carries on after that (or not at all, if it had ended).
+    if (!prompt || !socket.isOpen) return
     const s = live.current
-    s.epoch++
+    s.epoch = nextEpoch()
     s.outstanding = 0
-    s.ended = false
-    setEnded(false)
-    socket.send({ type: 'rewind', epoch: s.epoch, length: s.tokens.length })
+    socket.send({ type: 'prompt', epoch: s.epoch, text: prompt, tokens: s.tokens })
     pump()
   })
 
@@ -151,6 +183,9 @@ export default function ChatOutput({ socket }: { socket: ServerSocket }) {
       // The bar cannot sit below the end of the text. If the last token has not been
       // rendered yet, the resize observer repeats this once it is.
       syncBar()
+    } else if (message.type === 'error') {
+      if (message.epoch !== s.epoch) return
+      setError(message.message)
     }
   })
 
@@ -162,10 +197,12 @@ export default function ChatOutput({ socket }: { socket: ServerSocket }) {
   const handleRendered = useEffectEvent(() => pump())
 
   useEffect(() => {
-    return socket.subscribe({
-      onOpen: () => handleOpen(),
+    const unsubscribe = socket.subscribe({
+      onOpen: () => handleStart(),
       onMessage: (message) => handleMessage(message),
     })
+    handleStart() // the socket may be open already
+    return unsubscribe
   }, [socket])
 
   useEffect(() => {
@@ -203,8 +240,8 @@ export default function ChatOutput({ socket }: { socket: ServerSocket }) {
   function handleKeyDown(e: KeyboardEvent<HTMLDivElement>) {
     const s = live.current
     const target =
-      e.key === 'ArrowDown' ? s.barY + KEY_STEP
-      : e.key === 'ArrowUp' ? s.barY - KEY_STEP
+      e.key === 'ArrowDown' ? s.barY + LINE_HEIGHT
+      : e.key === 'ArrowUp' ? s.barY - LINE_HEIGHT
       : e.key === 'Home' ? 0
       : e.key === 'End' ? Infinity
       : null
@@ -213,19 +250,25 @@ export default function ChatOutput({ socket }: { socket: ServerSocket }) {
     moveBar(target)
   }
 
-  const canUp = barY > 0.5
-  const canDown = barY < maxY - 0.5
+  const canUp = barY > 0
+  const canDown = barY < maxY
+  const lines = barY / LINE_HEIGHT
 
   return (
     <div className="chat-output" ref={outputRef}>
       <div className="chat-output-text" style={{ height: barY }}>
-        <div className="chat-output-content" ref={contentRef}>
-          {tokens.map((token, i) => (
-            <Fragment key={i}>
-              {/^\s/.test(token) && ' '}
-              <span className="chat-output-token">{token.trimStart()}</span>
-            </Fragment>
-          ))}
+        <div className="chat-output-content" ref={contentRef} style={{ lineHeight: `${LINE_HEIGHT}px` }}>
+          {tokens.map((token, i) =>
+            token === NEWLINE ? (
+              // A block ends the line; a second one in a row leaves a blank line.
+              <span key={i} className="chat-output-break" style={{ height: tokens[i - 1] === NEWLINE ? LINE_HEIGHT : 0 }} />
+            ) : (
+              <Fragment key={i}>
+                {/^\s/.test(token) && ' '}
+                <span className="chat-output-token">{token.trimStart()}</span>
+              </Fragment>
+            ),
+          )}
         </div>
       </div>
 
@@ -239,9 +282,9 @@ export default function ChatOutput({ socket }: { socket: ServerSocket }) {
         aria-label="Output length"
         aria-orientation="vertical"
         aria-valuemin={0}
-        aria-valuemax={Math.round(maxY)}
-        aria-valuenow={Math.round(barY)}
-        aria-valuetext={ended && !canDown ? 'End of output' : undefined}
+        aria-valuemax={maxY / LINE_HEIGHT}
+        aria-valuenow={lines}
+        aria-valuetext={ended && !canDown ? 'End of output' : `${lines} ${lines === 1 ? 'line' : 'lines'}`}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerEnd}
@@ -253,6 +296,11 @@ export default function ChatOutput({ socket }: { socket: ServerSocket }) {
         </svg>
         <div className="chat-output-rule" />
         <div className="chat-output-rule" />
+        {(error || prompt) && (
+          <p className="chat-output-prompt" data-error={error !== null || undefined} title={error ?? prompt}>
+            {error ? `Generation failed: ${error}` : `Generating from: ${prompt}`}
+          </p>
+        )}
         <svg className="chat-output-arrow" data-disabled={!canDown || undefined} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <path d="m6 9 6 6 6-6" />
         </svg>

@@ -1,11 +1,13 @@
-import { useEffect, useState, type FormEvent, type KeyboardEvent } from 'react'
+import { useEffect, useState, type KeyboardEvent } from 'react'
 import ChatOutput from './ChatOutput'
 import { ServerSocket } from './serverSocket'
 import './App.css'
 
 function App() {
   const [input, setInput] = useState('')
-  const canSend = input.trim().length > 0
+  // The prompt the output responds to, and a count of how often one was set: setting the
+  // same prompt again still starts a fresh response.
+  const [prompt, setPrompt] = useState({ text: '', id: 0 })
 
   // One connection for the whole page; it reconnects on its own when it drops.
   const [socket] = useState(() => new ServerSocket())
@@ -14,25 +16,14 @@ function App() {
     return () => socket.close()
   }, [socket])
 
-  function send() {
-    const prompt = input.trim()
-    if (!prompt) return
-    // TODO: send the prompt to the LLM server once it exposes an HTTP API.
-    console.log('prompt:', prompt)
-    setInput('')
-  }
-
-  function handleSubmit(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault()
-    send()
-  }
-
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
-    // Enter sends, Shift+Enter inserts a newline; ignore Enter while an IME is composing.
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-      e.preventDefault()
-      send()
-    }
+    // Enter sets the prompt, Shift+Enter inserts a newline; ignore Enter while an IME is composing.
+    if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing) return
+    e.preventDefault()
+    const text = input.trim()
+    if (!text) return
+    setPrompt((p) => ({ text, id: p.id + 1 }))
+    setInput('')
   }
 
   return (
@@ -41,12 +32,13 @@ function App() {
         <h1>LMSway</h1>
       </header>
       <main className="chat">
-        <ChatOutput socket={socket} />
+        {/* Remounted per prompt, so every response starts from an empty output. */}
+        <ChatOutput key={prompt.id} socket={socket} prompt={prompt.text} />
         <div className="chat-footer">
-          <form className="chatbox" onSubmit={handleSubmit}>
+          <div className="chatbox">
             <textarea
               className="chatbox-input"
-              aria-label="Message"
+              aria-label="Prompt"
               placeholder="Ask anything…"
               rows={1}
               value={input}
@@ -54,19 +46,8 @@ function App() {
               onKeyDown={handleKeyDown}
               autoFocus
             />
-            <button
-              type="submit"
-              className="chatbox-send"
-              aria-label="Send message"
-              disabled={!canSend}
-            >
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M12 19V5" />
-                <path d="m5 12 7-7 7 7" />
-              </svg>
-            </button>
-          </form>
-          <p className="chat-hint"><code className="key">Enter</code> to set prompt; <code className="key">Shift</code>+<code className="key">Enter</code> for a new line</p>
+          </div>
+          <p className="chat-hint"><code className="key">Enter</code> to set prompt; <code className="key">Shift</code>+<code className="key">Enter</code> for a new line; drag the bar to generate</p>
         </div>
       </main>
     </>

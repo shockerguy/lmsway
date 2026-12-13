@@ -9,11 +9,14 @@ const WS_URL = `ws://${WS_HOST}:${WS_PORT}`
 const RECONNECT_DELAY_MS = 2000
 
 /**
- * Messages the client sends. `epoch` is bumped by the client on every rewind; the server
- * echoes it on everything it sends, so stale replies can be told apart from current ones.
+ * Messages the client sends. `epoch` is bumped by the client on every rewind or new prompt;
+ * the server echoes it on everything it sends, so stale replies can be told apart from
+ * current ones. A "token" is a word with its leading spaces, or a single newline.
  */
 export type ClientMessage =
-  /** Continue from token `length`, dropping anything the server still owes. */
+  /** Respond to `text`, continuing after `tokens` (the response the client already holds). */
+  | { type: 'prompt'; epoch: number; text: string; tokens: string[] }
+  /** Keep the first `length` tokens and generate afresh from there, dropping anything owed. */
   | { type: 'rewind'; epoch: number; length: number }
   /** Stream `count` more tokens. */
   | { type: 'generate'; epoch: number; count: number }
@@ -23,6 +26,8 @@ export type ServerMessage =
   | { type: 'token'; epoch: number; index: number; text: string }
   /** No tokens left; `length` is the total number of tokens. */
   | { type: 'end'; epoch: number; length: number }
+  /** Generation failed; an `end` follows. */
+  | { type: 'error'; epoch: number; message: string }
 
 export interface SocketListener {
   onOpen?: () => void
