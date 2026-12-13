@@ -54,7 +54,7 @@
   position: relative;
   width: 100%;
   text-align: center;
-  min-height: 100svh;
+  height: 100svh; /* fixed, so the chat output scrolls inside it instead of growing the page */
   display: flex;
   flex-direction: column;
   box-sizing: border-box;

@@ -12,6 +12,7 @@
   display: flex;
   flex-direction: column;
   justify-content: flex-end; /* prompt box + hint sit at the bottom */
+  min-height: 0; /* let the chat output shrink to fit, then scroll */
   width: 1126px;
   max-width: 100%;
   margin: 0 auto;
