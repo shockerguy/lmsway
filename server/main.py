@@ -4,26 +4,35 @@
 Usage:
     python ./main.py
         Start the websocket server on ws://localhost:8000 and, in the background, llama-server
-        with Qwen4-35B-A3B (Q4_K_M GGUF) on the local GPU. Clients set a prompt and then pull
-        the model's response a few words at a time; see handle_message() for the protocol.
+        with the model for the selected device (see LLM_DEVICE). Clients set a prompt and then
+        pull the model's response a few words at a time; see handle_message() for the protocol.
         While a client is connected it also receives a small JSON ping every second:
         {"type": "ping", "seq": <n>, "ts": <unix time>}.
         If llama-server or the model is not installed (and LLAMA_SERVER_URL is not set), it
         streams placeholder Lorem ipsum text instead, so the client can be developed without
-        a GPU.
+        a model.
 
     python ./main.py "<input string>"
-        Generate a response from Qwen4-35B-A3B on the local GPU via llama.cpp and print it.
+        Generate a response with the selected device's model via llama.cpp and print it.
+
+Devices (set up with ./init.sh gpu or ./init.sh cpu; both can be installed side by side):
+    gpu   Qwen4-35B-A3B (Q4_K_M GGUF), every layer offloaded to the NVIDIA GPU
+    cpu   LFM3-1.7B (Q4_K_M GGUF) on the CPU alone, for machines without a suitable GPU
 
 Optional environment variables (also read from the repo-root .env):
+    LLM_DEVICE        gpu | cpu  -- which device and model to run. Defaults to the device
+                      ./init.sh set up last, or gpu if it has not recorded one.
     SERVER_ADDRESS    interface the websocket server binds to (default localhost)
     PORT              websocket server port (default 8000)
-    LLAMA_SERVER_URL  use an already running llama-server at this URL instead of starting one
-    QWEN_REASONING    off | low | high | xhigh  -- thinking effort. Defaults to low for the
+    LLAMA_SERVER_URL  use an already running llama-server at this URL instead of starting one;
+                      LLM_DEVICE still picks the sampling settings, so match it to that model
+    LLM_REASONING     off | low | high | xhigh  -- thinking effort. Defaults to low for the
                       command line and off for the websocket, where the raw stream is shown
                       as it is generated and thinking would fill the output with reasoning.
-    QWEN_MAX_TOKENS   max tokens to generate (default 4096, or 32768 when thinking); for the
+                      LFM3 only has thinking on or off: every level but off turns it on.
+    LLM_MAX_TOKENS    max tokens to generate (default 4096, or 32768 when thinking); for the
                       websocket it caps the words of a response, which is roughly the same
+    QWEN_REASONING, QWEN_MAX_TOKENS are still read as older names for the two above.
 """
 import asyncio
 import glob
@@ -38,6 +47,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 
 import httpx
 from dotenv import load_dotenv
@@ -80,17 +90,82 @@ PLACEHOLDER_TEXT = (
 )
 PLACEHOLDER_DELAY_S = 0.04  # pause between placeholder words so the text visibly streams
 
-SERVER_BIN = os.path.join(ROOT, "llama.cpp", "bin", "llama-server")
-MODEL_GLOB = os.path.join(ROOT, "models", "Qwen4-35B-A3B-GGUF", "Qwen4-35B-A3B-Q4_K_M-00001-of-*.gguf")
+LLAMA_DIR = os.path.join(ROOT, "llama.cpp")
+MODELS_DIR = os.path.join(ROOT, "models")
+DEVICE_FILE = os.path.join(LLAMA_DIR, "device")  # written by ./init.sh: the device set up last
 LOG_FILE = os.path.join(ROOT, "llama-server.log")
-CONTEXT_SIZE = 65536
 LOAD_TIMEOUT_S = 900
 
-# Recommended sampling settings from the model card.
-SAMPLING = {
-    "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0},
-    "non_thinking": {"temperature": 0.8, "top_p": 0.90, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5},
+
+@dataclass(frozen=True)
+class Profile:
+    """What to run on one device: the model, how llama-server loads it, and how to sample."""
+
+    device: str  # "gpu" or "cpu": also the llama.cpp/<device>/ directory ./init.sh installs
+    name: str  # shown in logs
+    model_glob: str  # the model file, or the first shard of a split model
+    gpu_layers: int  # llama-server -ngl
+    context_size: int
+    sampling: dict[str, dict]  # "thinking" / "non_thinking" -> llama-server sampling parameters
+
+
+# Llama-server's own defaults (top_p 0.95, min_p 0.05, repeat_penalty 1.0) apply to anything a
+# sampling dict leaves out, so each sets every parameter its model card mentions.
+PROFILES = {
+    "gpu": Profile(
+        device="gpu",
+        name="Qwen4-35B-A3B",
+        model_glob=os.path.join(MODELS_DIR, "Qwen4-35B-A3B-GGUF", "Qwen4-35B-A3B-Q4_K_M-00001-of-*.gguf"),
+        gpu_layers=999,  # offload every layer to the GPU
+        context_size=65536,
+        # Recommended sampling settings from the model card.
+        sampling={
+            "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0},
+            "non_thinking": {"temperature": 0.8, "top_p": 0.90, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5},
+        },
+    ),
+    "cpu": Profile(
+        device="cpu",
+        name="LFM3-1.7B",
+        model_glob=os.path.join(MODELS_DIR, "LFM3-1.7B-GGUF", "LFM3-1.7B-Q4_K_M.gguf"),
+        gpu_layers=0,  # the CPU build has no GPU backend; keep it explicit regardless
+        context_size=32768,  # the model takes 256K, but each prompt here is one short turn
+        # The model card's general settings (chat, tools, agents), which it recommends with
+        # thinking on or off; its math/STEM set is not used.
+        sampling={
+            mode: {"temperature": 0.1, "top_p": 1.0, "top_k": 50, "min_p": 0.0, "repeat_penalty": 1.1}
+            for mode in ("thinking", "non_thinking")
+        },
+    ),
 }
+
+
+def select_profile() -> Profile:
+    """LLM_DEVICE, else the device ./init.sh set up last, else gpu."""
+    device = os.environ.get("LLM_DEVICE", "").strip().lower()
+    source = "LLM_DEVICE"
+    if not device:
+        source = DEVICE_FILE
+        try:
+            with open(DEVICE_FILE) as f:
+                device = f.read().strip().lower()
+        except OSError:
+            device = "gpu"
+    if device not in PROFILES:
+        sys.exit(f"error: {source} must be one of {', '.join(PROFILES)}, not {device!r}")
+    return PROFILES[device]
+
+
+def server_bin(profile: Profile) -> str:
+    path = os.path.join(LLAMA_DIR, profile.device, "llama-server")
+    legacy = os.path.join(LLAMA_DIR, "bin", "llama-server")  # GPU build from an older ./init.sh
+    if profile.device == "gpu" and not os.path.exists(path) and os.path.exists(legacy):
+        return legacy
+    return path
+
+
+PROFILE = select_profile()
+SERVER_BIN = server_bin(PROFILE)
 
 # What the client receives as one "token": a word with its leading spaces, or a single newline.
 # Model tokens are often pieces of words, and the client lays out every token as an unbreakable
@@ -110,18 +185,24 @@ def split_words(text: str, final: bool) -> tuple[list[str], str]:
     return words[:-1], words[-1]
 
 
+def env(name: str) -> str | None:
+    """LLM_<name>, or QWEN_<name> as it was called before there was more than one model."""
+    return os.environ.get(f"LLM_{name}") or os.environ.get(f"QWEN_{name}")
+
+
 def reasoning_settings(default_effort: str) -> tuple[str, bool]:
-    effort = (os.environ.get("QWEN_REASONING") or default_effort).lower()
+    effort = (env("REASONING") or default_effort).lower()
     return effort, effort != "off"
 
 
 def max_tokens(thinking: bool) -> int:
-    return int(os.environ.get("QWEN_MAX_TOKENS") or (32768 if thinking else 4096))
+    return int(env("MAX_TOKENS") or (32768 if thinking else 4096))
 
 
 def template_kwargs(effort: str, thinking: bool) -> dict:
-    # llama-server injects enable_thinking=true by default; the template rejects that
-    # alongside reasoning_effort=off, so always send both consistently.
+    # llama-server injects enable_thinking=true by default; the Qwen template rejects that
+    # alongside reasoning_effort=off, so always send both consistently. The LFM3 template
+    # reads only enable_thinking and ignores reasoning_effort.
     return {"reasoning_effort": effort, "enable_thinking": thinking}
 
 
@@ -153,25 +234,38 @@ def fail(msg: str):
 
 
 def find_model() -> str | None:
-    """First shard of the model, or None if llama-server or the model is not installed."""
-    shards = sorted(glob.glob(MODEL_GLOB))
+    """The model file (first shard of a split one), or None if it or llama-server is missing."""
+    shards = sorted(glob.glob(PROFILE.model_glob))
     if not shards or not os.path.exists(SERVER_BIN):
         return None
     return shards[0]
 
 
-def spawn_llama_server(model: str, port: int, kwargs: dict | None = None) -> subprocess.Popen:
-    """Start llama-server; `kwargs` become its default chat template arguments."""
+def missing_message() -> str:
+    return (
+        f"llama-server ({SERVER_BIN}) or the {PROFILE.name} model ({PROFILE.model_glob}) not found; "
+        f"run ./init.sh {PROFILE.device} and download the model, or set LLM_DEVICE"
+    )
+
+
+def llama_server_cmd(profile: Profile, binary: str, model: str, port: int, kwargs: dict | None = None) -> list[str]:
+    """The llama-server command line; `kwargs` become its default chat template arguments."""
     cmd = [
-        SERVER_BIN,
+        binary,
         "-m", model,              # llama.cpp picks up the remaining shards automatically
-        "-ngl", "999",            # offload every layer to the GPU
-        "-c", str(CONTEXT_SIZE),
+        "-ngl", str(profile.gpu_layers),
+        "-c", str(profile.context_size),
         "--host", "127.0.0.1",
         "--port", str(port),
     ]
     if kwargs:
         cmd += ["--chat-template-kwargs", json.dumps(kwargs)]
+    return cmd
+
+
+def spawn_llama_server(model: str, port: int, kwargs: dict | None = None) -> subprocess.Popen:
+    """Start llama-server for the selected device; `kwargs` become its default template arguments."""
+    cmd = llama_server_cmd(PROFILE, SERVER_BIN, model, port, kwargs)
     with open(LOG_FILE, "w") as log:
         return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
 
@@ -201,7 +295,7 @@ class LlamaBackend:
         self.error: str | None = None  # set if llama-server failed to start
         self.client = httpx.AsyncClient(base_url=self.base, timeout=httpx.Timeout(600, connect=5))
         self.effort, self.thinking = reasoning_settings("off")
-        self.sampling = SAMPLING["thinking" if self.thinking else "non_thinking"]
+        self.sampling = PROFILE.sampling["thinking" if self.thinking else "non_thinking"]
         self.max_words = max_tokens(self.thinking)
         self.prompt_ids: dict[str, list] = {}  # templated and tokenized prompts, by prompt text
 
@@ -258,9 +352,14 @@ class LlamaBackend:
             tokenized = await self._post("/tokenize", {
                 "content": templated["prompt"], "add_special": True, "parse_special": True,
             })
+            ids = tokenized["tokens"]
+            # A template that writes the BOS token itself (LFM3's does) gets a second one from
+            # add_special when the model also asks for one; a doubled BOS hurts small models.
+            if len(ids) >= 2 and ids[0] == ids[1]:
+                ids = ids[1:]
             if len(self.prompt_ids) > 256:
                 self.prompt_ids.clear()
-            self.prompt_ids[prompt] = tokenized["tokens"]
+            self.prompt_ids[prompt] = ids
         return self.prompt_ids[prompt]
 
     async def stream(self, prompt: str, generated: str, n_predict: int) -> AsyncIterator[tuple[str, str | None]]:
@@ -570,11 +669,7 @@ def make_backend() -> Backend:
     model = find_model()
     if model:
         return LlamaBackend(model=model)
-    print(
-        f"warning: llama-server ({SERVER_BIN}) or the model ({MODEL_GLOB}) not found; "
-        "streaming placeholder text instead (run ./init.sh and download the model)",
-        file=sys.stderr, flush=True,
-    )
+    print(f"warning: {missing_message()}; streaming placeholder text instead", file=sys.stderr, flush=True)
     return PlaceholderBackend()
 
 
@@ -600,7 +695,7 @@ async def serve_websocket():
 def generate(prompt: str):
     model = find_model()
     if not model:
-        fail(f"llama-server ({SERVER_BIN}) or the model ({MODEL_GLOB}) not found")
+        fail(missing_message())
 
     effort, thinking = reasoning_settings("low")
     port = free_port()
@@ -625,7 +720,7 @@ def generate(prompt: str):
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": max_tokens(thinking),
             "chat_template_kwargs": template_kwargs(effort, thinking),
-            **SAMPLING["thinking" if thinking else "non_thinking"],
+            **PROFILE.sampling["thinking" if thinking else "non_thinking"],
         }
         try:
             result = http(f"{base}/v1/chat/completions", request, timeout=3600)

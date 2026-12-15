@@ -9,12 +9,14 @@ python-dotenv>=1.0
 # Async HTTP client server/main.py streams generations from llama-server with.
 httpx==0.28.1
 
-# This package provides the `hf` CLI used to download the model weights
-# (ggml-org/Qwen4-35B-A3B-GGUF, Q4_K_M) into server/models/.
+# This package provides the `hf` CLI used to download the model weights into server/models/:
+# ggml-org/Qwen4-35B-A3B-GGUF (Q4_K_M) for the GPU, LiquidAI/LFM3-1.7B-GGUF (Q4_K_M) for the CPU.
 # The hf_xet extra enables faster downloads from Hugging Face's Xet storage.
 huggingface_hub[hf_xet]==2.7.0
 
-# Not installable with pip:
-#   - llama.cpp prebuilt CUDA binaries (release b13171, ubuntu-cuda-12.8-x64, plus the
-#     matching cudart package) unpacked into server/llama.cpp/bin/
-#   - NVIDIA driver with CUDA 12.x support or newer
+# Not installable with pip (./init.sh gpu|cpu installs llama.cpp):
+#   - GPU: llama.cpp prebuilt CUDA binaries (release b13171, ubuntu-cuda-12.8-x64, plus the
+#     matching cudart package) unpacked into server/llama.cpp/gpu/, and an NVIDIA driver
+#     with CUDA 12.x support or newer
+#   - CPU: llama.cpp prebuilt CPU binaries (release b13171, ubuntu-x64 or ubuntu-arm64)
+#     unpacked into server/llama.cpp/cpu/; they need libgomp1 and libssl3 from the system
