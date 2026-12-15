@@ -8,7 +8,20 @@ import {
   type KeyboardEvent,
   type PointerEvent,
 } from 'react'
+import { flushSync } from 'react-dom'
+import {
+  NEWLINE,
+  adjustSpan,
+  leadOf,
+  readContent,
+  splitWords,
+  toCodePoints,
+  tokenOffsets,
+  type DomPoint,
+  type Span,
+} from './outputText'
 import type { ServerMessage, ServerSocket } from './serverSocket'
+import SteerBar, { DEFAULT_ALPHA } from './SteerBar'
 import './ChatOutput.css'
 
 /** Tokens requested from the server at a time while the text is catching up with the bar. */
@@ -59,8 +72,8 @@ function reducedMotion(): boolean {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
-/** The token the server sends for a line break. */
-const NEWLINE = '\n'
+/** Pause after the last move of the strength slider before the server is told. */
+const ALPHA_DELAY_MS = 250
 
 /**
  * Epochs only ever grow, so tokens of an abandoned request that are still in flight can never
@@ -76,6 +89,62 @@ function contentBottom(content: HTMLElement): number {
   const last = content.lastElementChild
   if (!last) return 0
   return last.getBoundingClientRect().bottom - content.getBoundingClientRect().top
+}
+
+/** The element of each token, in order (a word's separator space is not one). */
+function tokenElements(content: HTMLElement): NodeListOf<HTMLElement> {
+  return content.querySelectorAll<HTMLElement>(':scope > [data-tok]')
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), max)
+}
+
+/**
+ * One token of the output. A word's leading whitespace is shown as a single space in its own
+ * inline span, where the line can break, and the word itself as an unbreakable inline-block
+ * whose box is exactly one line tall, which the bar logic measures. A newline is an empty
+ * block (a line's height tall when it leaves a blank line). `mark` is the steered span.
+ */
+function renderToken(tokens: string[], i: number, start: number, mark: Span | null) {
+  const token = tokens[i]
+  if (token === NEWLINE) {
+    return (
+      <span
+        key={i}
+        data-tok={i}
+        data-break=""
+        className="chat-output-break"
+        style={{ height: tokens[i - 1] === NEWLINE ? LINE_HEIGHT : 0 }}
+      />
+    )
+  }
+  const lead = leadOf(token)
+  const word = token.slice(lead.length)
+  const from = start + lead.length
+  const sepMarked = mark !== null && lead !== '' && mark.start < from && mark.end > start
+  const a = mark ? clamp(mark.start - from, 0, word.length) : 0
+  const b = mark ? clamp(mark.end - from, 0, word.length) : 0
+  return (
+    <Fragment key={i}>
+      {lead && (
+        <span data-sep={i} className={sepMarked ? 'chat-output-steered' : undefined}>
+          {' '}
+        </span>
+      )}
+      <span data-tok={i} className="chat-output-token">
+        {b > a ? (
+          <>
+            {word.slice(0, a)}
+            <mark className="chat-output-steered">{word.slice(a, b)}</mark>
+            {word.slice(b)}
+          </>
+        ) : (
+          word
+        )}
+      </span>
+    </Fragment>
+  )
 }
 
 interface Live {
@@ -123,6 +192,26 @@ interface Live {
   wheelLines: number
   /** Bring the bar into view once it has been rendered at its new position. */
   reveal: boolean
+  /** The user has edited the text in the box since it was last read back (see commitEdit()). */
+  dirty: boolean
+  /** The text when the user started editing, and the steered span then. */
+  editBase: string
+  editMark: Span | null
+  /**
+   * Edited text the server has not been given yet: it goes with the next message that
+   * generates, rewinds or steers. Edits are never sent per keystroke.
+   */
+  pendingText: string | null
+  /** The steered span as shown, in UTF-16 offsets of the text; null when it is not shown. */
+  mark: Span | null
+  /** Steering as the server last confirmed it; null when generation is not steered. */
+  steer: { snippet: string } | null
+  /** A steer_set awaiting its steer_status: the span it asked for and that span's text. */
+  pendingSteer: { span: Span; snippet: string } | null
+  /** Steering strength (alpha) for the next steer_set, and of the current steering. */
+  alpha: number
+  /** Pending steer_alpha send, or 0. */
+  alphaTimer: number
 }
 
 /**
@@ -133,6 +222,11 @@ interface Live {
  * hidden line below (unless the server has sent its ending token); dragging it up rewinds the
  * server and drops the tokens below that. Dragging it past the bottom or top of the box
  * scrolls the box. A changed prompt applies to the tokens generated from then on.
+ *
+ * The text is editable in place. Edits stay local until the user next generates (moves the
+ * bar) or steers: the edited text then goes to the server with that message, once. Selecting
+ * text shows a "Steer toward selection" button, which steers generation toward the selected
+ * span (highlighted while it is in effect); the bar under the box sets the strength.
  */
 export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; prompt: string }) {
   const [tokens, setTokens] = useState<string[]>([])
@@ -148,6 +242,17 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
   const [trackFloor, setTrackFloor] = useState(0)
   const [dragging, setDragging] = useState(false)
   const [rewindY, setRewindY] = useState<number | null>(null)
+  // Bumped to render the text afresh after the user edited it: the edited DOM is not React's.
+  const [editKey, setEditKey] = useState(0)
+  const [mark, setMark] = useState<Span | null>(null)
+  // While an edit moved the steered span, its old highlight would sit on the wrong text. It is
+  // hidden with an attribute outside the editable element: while the user edits, React must not
+  // touch the elements inside it, which are the browser's then.
+  const [markHidden, setMarkHidden] = useState(false)
+  const [steerSnippet, setSteerSnippet] = useState<string | null>(null)
+  const [steerError, setSteerError] = useState<string | null>(null)
+  const [alpha, setAlpha] = useState(DEFAULT_ALPHA)
+  const [selection, setSelection] = useState<{ span: Span; top: number; left: number } | null>(null)
 
   // Everything the socket, pointer and scroll handlers need to read or write synchronously.
   // Only touched from event handlers, effects and observer callbacks, never during render.
@@ -172,6 +277,15 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     scrollFrame: 0,
     wheelLines: 0,
     reveal: false,
+    dirty: false,
+    editBase: '',
+    editMark: null,
+    pendingText: null,
+    mark: null,
+    steer: null,
+    pendingSteer: null,
+    alpha: DEFAULT_ALPHA,
+    alphaTimer: 0,
   })
   const frameRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -185,9 +299,126 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     return roundLine(contentBottom(content))
   }
 
+  // -- editing and steering ----------------------------------------------------------------
+
+  /** The text in the box as the user sees it (edits included), and where `points` fall in it. */
+  function readBox(points: DomPoint[] = []) {
+    const content = contentRef.current
+    if (!content) return { text: live.current.tokens.join(''), offsets: points.map(() => null) }
+    return readContent(content, live.current.tokens, points)
+  }
+
+  /** Attach the edited text, if the server has not had it yet, to a message about to be sent. */
+  function withText<M extends object>(message: M): M & { output_text?: string } {
+    const text = live.current.pendingText
+    return text === null ? message : { ...message, output_text: text }
+  }
+
+  /** The user typed or deleted in the box. Nothing is sent: see commitEdit(). */
+  function handleInput() {
+    const s = live.current
+    if (!s.dirty) {
+      s.dirty = true
+      s.editBase = s.tokens.join('')
+      s.editMark = s.mark
+      // Words still on their way were generated after the old text: drop them.
+      s.epoch = nextEpoch()
+      s.outstanding = 0
+      setMaxY(Infinity)
+    }
+    const text = readBox().text
+    if (s.editMark) {
+      // An edit after the steered span leaves it be; one before it moves it; one inside it
+      // makes it stale. The highlight comes back (moved) when the edit is read back.
+      s.mark = adjustSpan(s.editMark, s.editBase, text)
+      setMarkHidden(s.mark?.start !== s.editMark.start)
+    }
+    // Keep what is being typed above the bar, where it can be seen.
+    const content = contentRef.current
+    const sel = window.getSelection()
+    if (content && sel && sel.rangeCount > 0) {
+      const rect = sel.getRangeAt(0).getBoundingClientRect()
+      const y = rect.bottom - content.getBoundingClientRect().top
+      if (rect.height > 0 && y > s.barY) {
+        s.barY = ceilLine(y)
+        setBarY(s.barY)
+        s.reveal = true
+      }
+    }
+  }
+
+  /**
+   * Take the user's edits into the token list, which the box is then rendered from again. The
+   * server gets the edited text with the next message that generates, rewinds or steers.
+   */
+  function commitEdit() {
+    const s = live.current
+    if (!s.dirty) return
+    const text = readBox().text
+    s.dirty = false
+    s.tokens = splitWords(text)
+    s.pendingText = text
+    s.ended = false
+    s.outstanding = 0
+    flushSync(() => {
+      setTokens(s.tokens)
+      setEditKey((key) => key + 1)
+      setEnded(false)
+      setError(null)
+      setMaxY(Infinity)
+      setMark(s.mark)
+      setMarkHidden(false)
+    })
+  }
+
+  /** Steer generation toward the selected text. */
+  function steerToSelection() {
+    const s = live.current
+    if (!selection || !s.prompt) return
+    commitEdit() // the selection's offsets are already in the edited text
+    const text = s.tokens.join('')
+    const { span } = selection
+    s.pendingSteer = { span, snippet: text.slice(span.start, span.end) }
+    const sent = socket.send(withText({
+      type: 'steer_set' as const,
+      epoch: s.epoch,
+      char_start: toCodePoints(text, span.start),
+      char_end: toCodePoints(text, span.end),
+      alpha: s.alpha,
+    }))
+    if (sent) s.pendingText = null
+    else setSteerError('not connected to the server')
+    window.getSelection()?.removeAllRanges()
+    setSelection(null)
+    pump()
+  }
+
+  function clearSteering() {
+    const s = live.current
+    commitEdit() // the highlight goes, which re-renders the text
+    window.clearTimeout(s.alphaTimer)
+    s.pendingSteer = null
+    s.steer = null
+    s.mark = s.editMark = null
+    setMark(null)
+    setSteerSnippet(null)
+    setSteerError(null)
+    socket.send({ type: 'steer_clear' })
+  }
+
+  function changeAlpha(value: number) {
+    const s = live.current
+    s.alpha = value
+    setAlpha(value)
+    if (!s.steer) return
+    window.clearTimeout(s.alphaTimer)
+    s.alphaTimer = window.setTimeout(() => socket.send({ type: 'steer_alpha', alpha: live.current.alpha }), ALPHA_DELAY_MS)
+  }
+
   /** Snap the bar to the line nearest `y`, drop tokens it no longer needs and request any it does. */
   function moveBar(y: number) {
     const s = live.current
+    commitEdit() // moving the bar generates or rewinds: from the text as edited
     const max = limit()
     setMaxY(max)
     const snapped = Math.min(Math.max(roundLine(y), 0), max)
@@ -205,7 +436,7 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     const content = contentRef.current
     if (!content) return
     const origin = content.getBoundingClientRect().top
-    const rendered = content.children
+    const rendered = tokenElements(content)
     let keep = rendered.length
     // Token tops sit on multiples of LINE_HEIGHT; compare half a line out to absorb rounding.
     const cutoff = reach(s.barY) - LINE_HEIGHT / 2
@@ -219,7 +450,13 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     setEnded(false)
     setError(null)
     setTokens(s.tokens)
-    socket.send({ type: 'rewind', epoch: s.epoch, length: keep })
+    if (socket.send(withText({ type: 'rewind' as const, epoch: s.epoch, length: keep }))) s.pendingText = null
+    // The steered span cannot reach past the text: what is generated there later is new.
+    const length = s.tokens.join('').length
+    if (s.mark && s.mark.end > length) {
+      s.mark = s.mark.start < length ? { start: s.mark.start, end: length } : null
+      setMark(s.mark)
+    }
   }
 
   /** Keep the bar within its limits after the text changed size. */
@@ -237,11 +474,15 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
   function pump() {
     const s = live.current
     const content = contentRef.current
-    if (!content || !s.prompt || s.ended || s.outstanding > 0 || !socket.isOpen) return
+    // While the user is editing, nothing generates until they move the bar (see commitEdit()).
+    if (!content || !s.prompt || s.ended || s.outstanding > 0 || s.dirty || !socket.isOpen) return
     // Wait until the tokens we hold are on screen, otherwise the measurement is stale.
-    if (content.children.length !== s.tokens.length) return
+    if (tokenElements(content).length !== s.tokens.length) return
     if (contentBottom(content) >= reach(s.barY) - LINE_HEIGHT / 2) return
-    if (socket.send({ type: 'generate', epoch: s.epoch, count: BATCH_SIZE })) s.outstanding = BATCH_SIZE
+    if (socket.send(withText({ type: 'generate' as const, epoch: s.epoch, count: BATCH_SIZE }))) {
+      s.outstanding = BATCH_SIZE
+      s.pendingText = null
+    }
   }
 
   /**
@@ -251,10 +492,34 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
   function sendPrompt() {
     const s = live.current
     if (!socket.isOpen) return
+    commitEdit()
     s.epoch = nextEpoch()
     s.outstanding = 0
-    socket.send({ type: 'prompt', epoch: s.epoch, text: s.prompt, tokens: s.tokens })
+    // The tokens are the response as the user has it, edits included.
+    if (socket.send({ type: 'prompt', epoch: s.epoch, text: s.prompt, tokens: s.tokens })) s.pendingText = null
     pump()
+  }
+
+  /** After a reconnect the server's session is fresh: steer it again toward the same span. */
+  function resendSteering() {
+    const s = live.current
+    if (!s.steer || !s.prompt) return
+    if (!s.mark) {
+      // The span was edited away; the vector it gave cannot be rebuilt.
+      s.steer = null
+      setSteerSnippet(null)
+      setSteerError('the connection dropped and the steered text has since changed: select it again')
+      return
+    }
+    const text = s.tokens.join('')
+    s.pendingSteer = { span: s.mark, snippet: s.steer.snippet }
+    socket.send({
+      type: 'steer_set',
+      epoch: s.epoch,
+      char_start: toCodePoints(text, s.mark.start),
+      char_end: toCodePoints(text, s.mark.end),
+      alpha: s.alpha,
+    })
   }
 
   // -- scrolling ---------------------------------------------------------------------------
@@ -503,7 +768,9 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
   // latest render without making the effects re-subscribe.
 
   const handleOpen = useEffectEvent(() => {
-    if (live.current.prompt) sendPrompt()
+    if (!live.current.prompt) return
+    sendPrompt()
+    resendSteering()
   })
 
   const handlePromptSettled = useEffectEvent(() => {
@@ -520,8 +787,29 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
 
   const handleMessage = useEffectEvent((message: ServerMessage) => {
     const s = live.current
-    if (message.type === 'token') {
-      if (message.epoch !== s.epoch || message.index !== s.tokens.length) return
+    if (message.type === 'steer_status') {
+      const pending = s.pendingSteer
+      s.pendingSteer = null
+      setSteerError(message.error ?? null)
+      if (!message.active) {
+        s.steer = null
+        s.mark = s.editMark = null
+        if (!s.dirty) setMark(null) // else when the edit is read back
+        setSteerSnippet(null)
+      } else if (pending && !message.error) {
+        // A new steer_set took effect (a failed one leaves the previous steering in place).
+        s.steer = { snippet: pending.snippet }
+        s.mark = pending.span
+        if (s.dirty) {
+          // Typed since it was sent: the span's offsets no longer line up with the box.
+          s.mark = s.editMark = null
+        } else {
+          setMark(s.mark)
+        }
+        setSteerSnippet(pending.snippet)
+      }
+    } else if (message.type === 'token') {
+      if (s.dirty || message.epoch !== s.epoch || message.index !== s.tokens.length) return
       s.outstanding = Math.max(0, s.outstanding - 1)
       s.tokens = [...s.tokens, message.text]
       setTokens(s.tokens)
@@ -591,6 +879,41 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     if (live.current.scrollTarget === null) holdView()
   })
 
+  /** Offer to steer toward the selection while text in the box is selected. */
+  const handleSelectionChange = useEffectEvent(() => {
+    const content = contentRef.current
+    const frame = frameRef.current
+    const sel = window.getSelection()
+    if (!content || !frame || !sel || sel.rangeCount === 0 || sel.isCollapsed) {
+      setSelection(null)
+      return
+    }
+    const range = sel.getRangeAt(0)
+    if (!content.contains(range.startContainer) || !content.contains(range.endContainer)) {
+      setSelection(null)
+      return
+    }
+    const {
+      offsets: [start, end],
+    } = readBox([
+      { node: range.startContainer, offset: range.startOffset },
+      { node: range.endContainer, offset: range.endOffset },
+    ])
+    if (start === null || end === null || end <= start) {
+      setSelection(null)
+      return
+    }
+    const rect = range.getBoundingClientRect()
+    const box = frame.getBoundingClientRect()
+    setSelection({ span: { start, end }, top: rect.top - box.top, left: rect.left + rect.width / 2 - box.left })
+  })
+
+  useEffect(() => {
+    const onSelectionChange = () => handleSelectionChange()
+    document.addEventListener('selectionchange', onSelectionChange)
+    return () => document.removeEventListener('selectionchange', onSelectionChange)
+  }, [])
+
   useEffect(() => {
     const unsubscribe = socket.subscribe({
       onOpen: () => handleOpen(),
@@ -605,11 +928,12 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     return () => window.clearTimeout(timer)
   }, [prompt])
 
+  // Observed again after an edit, which renders a new content element (editKey).
   useEffect(() => {
     const observer = new ResizeObserver(() => handleObserved())
     for (const el of [frameRef.current, barRef.current, contentRef.current]) if (el) observer.observe(el)
     return () => observer.disconnect()
-  }, [])
+  }, [editKey])
 
   useEffect(() => {
     const scroller = scrollRef.current
@@ -641,6 +965,7 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     return () => {
       cancelAnimationFrame(s.frame)
       cancelAnimationFrame(s.scrollFrame)
+      window.clearTimeout(s.alphaTimer)
     }
   }, [])
 
@@ -660,6 +985,7 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
 
   function handlePointerDown(e: PointerEvent<HTMLDivElement>) {
     if (e.button !== 0) return
+    commitEdit() // measure the edited text from the start of the drag
     e.currentTarget.setPointerCapture(e.pointerId)
     live.current.grab = e.clientY - e.currentTarget.getBoundingClientRect().top
     live.current.pointerY = e.clientY
@@ -707,24 +1033,28 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
   const lines = barY / LINE_HEIGHT
   // Room for the bar and the blank lines below it, plus one more line to scroll into while dragging.
   const trackHeight = Math.max(viewHeight, trackFloor, ceilLine(barY + barHeight + (BLANK_LINES + 1) * LINE_HEIGHT))
+  const offsets = tokenOffsets(tokens)
 
   return (
+    <>
     <div className="chat-output" ref={frameRef}>
       <div className="chat-output-scroller" ref={scrollRef} style={{ height: viewHeight }}>
         <div className="chat-output-track" style={{ height: trackHeight }} data-rewinding={rewindY !== null || undefined}>
-          <div className="chat-output-text" style={{ height: rewindY ?? barY }}>
-            <div className="chat-output-content" ref={contentRef} style={{ lineHeight: `${LINE_HEIGHT}px` }}>
-              {tokens.map((token, i) =>
-                token === NEWLINE ? (
-                  // A block ends the line; a second one in a row leaves a blank line.
-                  <span key={i} className="chat-output-break" style={{ height: tokens[i - 1] === NEWLINE ? LINE_HEIGHT : 0 }} />
-                ) : (
-                  <Fragment key={i}>
-                    {/^\s/.test(token) && ' '}
-                    <span className="chat-output-token">{token.trimStart()}</span>
-                  </Fragment>
-                ),
-              )}
+          <div className="chat-output-text" style={{ height: rewindY ?? barY }} data-stale-mark={markHidden || undefined}>
+            <div
+              className="chat-output-content"
+              key={editKey}
+              ref={contentRef}
+              style={{ lineHeight: `${LINE_HEIGHT}px` }}
+              contentEditable="plaintext-only"
+              suppressContentEditableWarning
+              spellCheck={false}
+              role="textbox"
+              aria-multiline="true"
+              aria-label="Output (editable)"
+              onInput={handleInput}
+            >
+              {tokens.map((_, i) => renderToken(tokens, i, offsets[i], mark))}
             </div>
           </div>
 
@@ -763,6 +1093,24 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
           </div>
         </div>
       </div>
+
+      {selection && prompt && (
+        <button
+          type="button"
+          className="chat-output-steer"
+          style={{
+            top: selection.top >= 36 ? selection.top - 34 : selection.top + LINE_HEIGHT + 4,
+            left: clamp(selection.left, 90, (frameRef.current?.clientWidth ?? 180) - 90),
+          }}
+          // Keep the selection: a click would otherwise collapse it before the button sees it.
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={steerToSelection}
+        >
+          Steer toward selection
+        </button>
+      )}
     </div>
+    <SteerBar snippet={steerSnippet} alpha={alpha} error={steerError} onAlpha={changeAlpha} onClear={clearSteering} />
+    </>
   )
 }

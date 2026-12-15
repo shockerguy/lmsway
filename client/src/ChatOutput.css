@@ -28,7 +28,7 @@
 
 /* Clipped to the bar's position, so it shows exactly the lines above the bar. */
 .chat-output-text {
-  overflow: hidden;
+  overflow: clip; /* not hidden: a caret moved into the clipped words must not scroll it */
   transition: height 0.1s ease-out;
 }
 
@@ -130,4 +130,47 @@
   .chat-output-bar {
     transition: none;
   }
+}
+
+/* The text is editable in place; the box's own border is the bar, so no focus ring. */
+.chat-output {
+  position: relative; /* for the steer button */
+}
+
+.chat-output-content {
+  outline: none;
+  caret-color: var(--accent);
+  white-space: normal;
+}
+
+/* The span generation is steered toward. */
+.chat-output-steered {
+  background: var(--accent-bg);
+  color: inherit;
+  box-shadow: inset 0 -2px 0 var(--accent-border);
+}
+
+.chat-output-steer {
+  position: absolute;
+  z-index: 1;
+  transform: translateX(-50%);
+  padding: 4px 10px;
+  border: 1px solid var(--accent-border);
+  background: var(--bg);
+  box-shadow: var(--shadow);
+  color: var(--accent);
+  font: inherit;
+  font-size: 13px;
+  white-space: nowrap;
+  cursor: pointer;
+
+  &:hover {
+    background: var(--accent-bg);
+  }
+}
+
+/* An edit moved or broke the steered span: hide its old highlight until the edit is read back. */
+.chat-output-text[data-stale-mark] .chat-output-steered {
+  background: none;
+  box-shadow: none;
 }

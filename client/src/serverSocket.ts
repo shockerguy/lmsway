@@ -16,10 +16,24 @@ const RECONNECT_DELAY_MS = 2000
 export type ClientMessage =
   /** Respond to `text`, continuing after `tokens` (the response the client already holds). */
   | { type: 'prompt'; epoch: number; text: string; tokens: string[] }
-  /** Keep the first `length` tokens and generate afresh from there, dropping anything owed. */
-  | { type: 'rewind'; epoch: number; length: number }
+  /**
+   * Keep the first `length` tokens and generate afresh from there, dropping anything owed.
+   * `output_text` (here and below) is the whole response after the user edited it: the server
+   * adopts it under `epoch` before the rest of the message applies. It is only sent once,
+   * with the first message after the edit, never per keystroke.
+   */
+  | { type: 'rewind'; epoch: number; length: number; output_text?: string }
   /** Stream `count` more tokens. */
-  | { type: 'generate'; epoch: number; count: number }
+  | { type: 'generate'; epoch: number; count: number; output_text?: string }
+  /**
+   * Steer generation toward the response's characters [char_start, char_end), counted in
+   * Unicode code points, with strength `alpha` (0 to 2).
+   */
+  | { type: 'steer_set'; epoch: number; char_start: number; char_end: number; alpha: number; output_text?: string }
+  /** Change the strength of the current steering. */
+  | { type: 'steer_alpha'; alpha: number }
+  /** Stop steering. */
+  | { type: 'steer_clear' }
 
 export type ServerMessage =
   | { type: 'ping'; seq: number; ts: number }
@@ -28,6 +42,15 @@ export type ServerMessage =
   | { type: 'end'; epoch: number; length: number }
   /** Generation failed; an `end` follows. */
   | { type: 'error'; epoch: number; message: string }
+  /** The answer to every steer_* message: whether generation is steered now, and toward what. */
+  | {
+      type: 'steer_status'
+      active: boolean
+      char_start?: number
+      char_end?: number
+      alpha?: number
+      error?: string
+    }
 
 export interface SocketListener {
   onOpen?: () => void

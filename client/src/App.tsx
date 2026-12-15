@@ -33,7 +33,7 @@ function App() {
               autoFocus
             />
           </div>
-          <p className="chat-hint">Drag the bar down to generate from the prompt; drag it to the top to start over</p>
+          <p className="chat-hint">Drag the bar down to generate and up to take text back. Edit the output in place, or select part of it to steer toward it</p>
         </div>
       </main>
     </>

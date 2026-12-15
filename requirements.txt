@@ -6,15 +6,22 @@ websockets==17.4
 # Loads SERVER_ADDRESS / PORT from the repo-root .env (shared with the client).
 python-dotenv>=1.0
 
-# Async HTTP client server/main.py streams generations from llama-server with.
-httpx==0.28.1
+# Activations and steering vectors (server/engine.py, server/steering.py).
+numpy==2.5.5
+
+# Renders the model's own chat template (Jinja, as Hugging Face templates are written).
+jinja2==3.1.6
+
+# Tests (server/tests/) and scripts/sweep_layers.py.
+pytest==9.2.0
 
 # This package provides the `hf` CLI used to download the model weights into server/models/:
 # ggml-org/Qwen4-35B-A3B-GGUF (Q4_K_M) for the GPU, LiquidAI/LFM3-1.7B-GGUF (Q4_K_M) for the CPU.
 # The hf_xet extra enables faster downloads from Hugging Face's Xet storage.
 huggingface_hub[hf_xet]==2.7.0
 
-# Not installable with pip (./init.sh gpu|cpu installs llama.cpp):
+# Not installable with pip (./init.sh gpu|cpu installs llama.cpp; server/main.py loads its
+# libllama.so in-process with ctypes, see server/llama_ffi.py):
 #   - GPU: llama.cpp prebuilt CUDA binaries (release b13171, ubuntu-cuda-12.8-x64, plus the
 #     matching cudart package) unpacked into server/llama.cpp/gpu/, and an NVIDIA driver
 #     with CUDA 12.x support or newer
