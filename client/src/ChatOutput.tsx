@@ -20,8 +20,8 @@ import {
   type DomPoint,
   type Span,
 } from './outputText'
-import type { ServerMessage, ServerSocket } from './serverSocket'
-import SteerBar, { DEFAULT_ALPHA } from './SteerBar'
+import type { ServerMessage, ServerSocket, SessionConfig } from './serverSocket'
+import SteerBar from './SteerBar'
 import './ChatOutput.css'
 
 /** Tokens requested from the server at a time while the text is catching up with the bar. */
@@ -212,6 +212,8 @@ interface Live {
   alpha: number
   /** Pending steer_alpha send, or 0. */
   alphaTimer: number
+  /** Auto mode: the bar follows the end of the text, so generation goes on until the response ends. */
+  auto: boolean
 }
 
 /**
@@ -227,8 +229,38 @@ interface Live {
  * bar) or steers: the edited text then goes to the server with that message, once. Selecting
  * text shows a "Steer toward selection" button, which steers generation toward the selected
  * span (highlighted while it is in effect); the bar under the box sets the strength.
+ *
+ * In auto mode the bar moves down by itself as the text reaches it, so generation goes on
+ * until the response ends (or reaches the word limit). Taking hold of the bar (a click, a
+ * drag or a key) turns auto mode off, so the bar stays wherever it is put.
+ *
+ * `config` is the session config last given to the socket: when it changes, generation goes
+ * on afresh from the end of the text under the new settings (and steering is computed again
+ * if the steering layer changed, as the server drops it then).
  */
-export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; prompt: string }) {
+export default function ChatOutput({
+  socket,
+  prompt,
+  alpha,
+  config,
+  auto,
+  onAutoChange,
+  onAlphaChange,
+  onSteerChange,
+}: {
+  socket: ServerSocket
+  prompt: string
+  /** Steering strength: of the current steering, and of the next. */
+  alpha: number
+  config: SessionConfig
+  /** Generate on by itself until the response ends. */
+  auto: boolean
+  /** Asks for auto mode off: the user took hold of the bar. */
+  onAutoChange: (auto: boolean) => void
+  onAlphaChange: (alpha: number) => void
+  /** Told what generation is steered toward (null: nothing) and why steering failed, when that changes. */
+  onSteerChange: (snippet: string | null, error: string | null) => void
+}) {
   const [tokens, setTokens] = useState<string[]>([])
   const [ended, setEnded] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -251,7 +283,6 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
   const [markHidden, setMarkHidden] = useState(false)
   const [steerSnippet, setSteerSnippet] = useState<string | null>(null)
   const [steerError, setSteerError] = useState<string | null>(null)
-  const [alpha, setAlpha] = useState(DEFAULT_ALPHA)
   const [selection, setSelection] = useState<{ span: Span; top: number; left: number } | null>(null)
 
   // Everything the socket, pointer and scroll handlers need to read or write synchronously.
@@ -284,8 +315,9 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     mark: null,
     steer: null,
     pendingSteer: null,
-    alpha: DEFAULT_ALPHA,
+    alpha,
     alphaTimer: 0,
+    auto,
   })
   const frameRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -408,8 +440,8 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
 
   function changeAlpha(value: number) {
     const s = live.current
+    if (value === s.alpha) return
     s.alpha = value
-    setAlpha(value)
     if (!s.steer) return
     window.clearTimeout(s.alphaTimer)
     s.alphaTimer = window.setTimeout(() => socket.send({ type: 'steer_alpha', alpha: live.current.alpha }), ALPHA_DELAY_MS)
@@ -486,6 +518,28 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
   }
 
   /**
+   * Auto mode: move the bar down to the end of the text, which pump() then asks to go a line
+   * further. Called whenever the text grows, so it keeps going until the response ends. Leaves
+   * the bar be while it is held, rewinding or the text is being edited. The box scrolls along
+   * if the bar was in view.
+   */
+  function autoAdvance() {
+    const s = live.current
+    const content = contentRef.current
+    const scroller = scrollRef.current
+    if (!s.auto || !content || !scroller || !s.prompt || s.ended || s.dirty) return
+    if (s.grab !== null || s.rewindY !== null) return
+    if (tokenElements(content).length !== s.tokens.length) return // not on screen yet
+    // At least the first line: with the bar at the top no text is wanted at all.
+    const end = Math.max(LINE_HEIGHT, ceilLine(contentBottom(content)))
+    if (end <= s.barY) return
+    const following = s.barY <= visibleRange(s.scrollTarget ?? scroller.scrollTop).max
+    s.barY = end
+    setBarY(end)
+    if (following) s.reveal = true
+  }
+
+  /**
    * Give the server the prompt and the text we hold; it generates from both from now on.
    * Also used after a reconnect, when the server's session is fresh.
    */
@@ -500,24 +554,31 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     pump()
   }
 
-  /** After a reconnect the server's session is fresh: steer it again toward the same span. */
-  function resendSteering() {
+  /**
+   * The server dropped steering (a new connection, or another steering layer): steer it again
+   * toward the same span. `reason` says why, should that span be gone.
+   */
+  function resendSteering(reason: string) {
     const s = live.current
-    if (!s.steer || !s.prompt) return
-    if (!s.mark) {
-      // The span was edited away; the vector it gave cannot be rebuilt.
-      s.steer = null
-      setSteerSnippet(null)
-      setSteerError('the connection dropped and the steered text has since changed: select it again')
-      return
-    }
+    if (!s.prompt) return
     const text = s.tokens.join('')
-    s.pendingSteer = { span: s.mark, snippet: s.steer.snippet }
+    if (!s.pendingSteer) {
+      if (!s.steer) return
+      if (!s.mark) {
+        // The span was edited away; the vector it gave cannot be rebuilt.
+        s.steer = null
+        setSteerSnippet(null)
+        setSteerError(`${reason} and the steered text has since changed: select it again`)
+        return
+      }
+      s.pendingSteer = { span: s.mark, snippet: s.steer.snippet }
+    }
+    const span = s.pendingSteer.span
     socket.send({
       type: 'steer_set',
       epoch: s.epoch,
-      char_start: toCodePoints(text, s.mark.start),
-      char_end: toCodePoints(text, s.mark.end),
+      char_start: toCodePoints(text, span.start),
+      char_end: toCodePoints(text, span.end),
       alpha: s.alpha,
     })
   }
@@ -770,8 +831,40 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
   const handleOpen = useEffectEvent(() => {
     if (!live.current.prompt) return
     sendPrompt()
-    resendSteering()
+    resendSteering('the connection dropped')
   })
+
+  /** The session config changed (and went out on the socket just before this). */
+  const handleConfigChanged = useEffectEvent((layerChanged: boolean) => {
+    const s = live.current
+    // A new connection is sent the prompt and steering again anyway.
+    if (!s.prompt || !socket.isOpen) return
+    if (s.dirty) {
+      // Mid-edit the span's offsets are not the server's: steering cannot be rebuilt now.
+      // Nothing else to do: the edit, once committed, goes on from the edited text.
+      if (layerChanged && (s.steer || s.pendingSteer)) {
+        s.steer = s.pendingSteer = null
+        s.mark = s.editMark = null
+        setSteerSnippet(null)
+        setSteerError('the steering layer changed while the text was being edited: select it again')
+      }
+      return
+    }
+    // Words generated ahead under the old settings are gone; and a response that ended at
+    // the old word limit may go on under a higher one.
+    s.epoch = nextEpoch()
+    s.outstanding = 0
+    s.ended = false
+    setEnded(false)
+    setError(null)
+    setMaxY(Infinity)
+    if (socket.send(withText({ type: 'rewind' as const, epoch: s.epoch, length: s.tokens.length }))) s.pendingText = null
+    if (layerChanged) resendSteering('the steering layer changed')
+    pump()
+  })
+
+  const handleAlphaProp = useEffectEvent((value: number) => changeAlpha(value))
+  const reportSteer = useEffectEvent((snippet: string | null, error: string | null) => onSteerChange(snippet, error))
 
   const handlePromptSettled = useEffectEvent(() => {
     const s = live.current
@@ -838,10 +931,20 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
       setBarHeight(s.barHeight)
     }
     syncBar()
+    autoAdvance()
     pump()
   })
 
-  const handleRendered = useEffectEvent(() => pump())
+  const handleRendered = useEffectEvent(() => {
+    autoAdvance()
+    pump()
+  })
+
+  const handleAutoProp = useEffectEvent((value: boolean) => {
+    live.current.auto = value
+    autoAdvance()
+    pump()
+  })
 
   const handleWheel = useEffectEvent((e: WheelEvent) => {
     const s = live.current
@@ -922,6 +1025,21 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     return unsubscribe
   }, [socket])
 
+  useEffect(() => handleAlphaProp(alpha), [alpha])
+
+  useEffect(() => handleAutoProp(auto), [auto])
+
+  useEffect(() => reportSteer(steerSnippet, steerError), [steerSnippet, steerError])
+
+  // Skips the first config: a connection starts with it.
+  const lastConfig = useRef(config)
+  useEffect(() => {
+    const last = lastConfig.current
+    if (config === last) return
+    lastConfig.current = config
+    handleConfigChanged(config.layer !== last.layer)
+  }, [config])
+
   // The prompt is whatever is in the input box; wait for typing to pause before using it.
   useEffect(() => {
     const timer = window.setTimeout(() => handlePromptSettled(), PROMPT_DELAY_MS)
@@ -983,8 +1101,17 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
     revealBar()
   })
 
+  /** The user moves the bar themselves: auto mode would fight them, so it goes off. */
+  function stopAuto() {
+    const s = live.current
+    if (!s.auto) return
+    s.auto = false // at once, before the prop comes back round
+    onAutoChange(false)
+  }
+
   function handlePointerDown(e: PointerEvent<HTMLDivElement>) {
     if (e.button !== 0) return
+    stopAuto()
     commitEdit() // measure the edited text from the start of the drag
     e.currentTarget.setPointerCapture(e.pointerId)
     live.current.grab = e.clientY - e.currentTarget.getBoundingClientRect().top
@@ -1023,6 +1150,7 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
       : null
     if (target === null) return
     e.preventDefault()
+    stopAuto()
     s.reveal = true
     moveBar(target)
     revealBar() // in case the bar did not move but is out of view
@@ -1110,7 +1238,7 @@ export default function ChatOutput({ socket, prompt }: { socket: ServerSocket; p
         </button>
       )}
     </div>
-    <SteerBar snippet={steerSnippet} alpha={alpha} error={steerError} onAlpha={changeAlpha} onClear={clearSteering} />
+    <SteerBar snippet={steerSnippet} alpha={alpha} error={steerError} onAlpha={onAlphaChange} onClear={clearSteering} />
     </>
   )
 }

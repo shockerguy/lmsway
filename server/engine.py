@@ -187,6 +187,14 @@ class Context:
                     del self.checkpoints[i]
                     break
 
+    def set_layer(self, layer: int):
+        """Capture and steer at another layer; forgets everything decoded."""
+        self.layer = layer
+        self.cvec = self.cvec_wanted = None
+        self._apply_cvec(None)
+        self._clear()
+        self._reset_memory()
+
     def _reset_memory(self):
         """Forget everything decoded (the caller clears the memory itself)."""
         self.tokens = []
@@ -378,13 +386,8 @@ class LlamaContext(Context):
         self.set_layer(self.layer)
 
     def set_layer(self, layer: int):
-        """Capture and steer at another layer; forgets everything decoded."""
-        self.layer = layer
         self._target = f"l_out-{layer}".encode()
-        self.cvec = self.cvec_wanted = None
-        self._apply_cvec(None)
-        self._clear()
-        self._reset_memory()
+        super().set_layer(layer)
 
     def close(self):
         if self.ctx:
@@ -518,6 +521,7 @@ class Runtime:
         self.prompt_cache: dict[str, list[int]] = {}
         self.contexts = 0
         self.max_contexts = int(os.environ.get("LLM_MAX_SESSIONS") or 4)
+        self.layer_steer_norms: dict[int, float] = {}  # steer_norm at layers other than `layer`
 
     async def run(self, fn, *args):
         return await asyncio.get_running_loop().run_in_executor(self.executor, fn, *args)
@@ -589,6 +593,17 @@ class Runtime:
         ctx.sync(ids, need_logits=False)
         norms = np.linalg.norm(ctx.activations()[1:], axis=1)
         return float(statistics.median(norms.tolist())) if len(norms) else 1.0
+
+
+    def steer_norm_at(self, ctx: Context) -> float:
+        """steer_norm for steering at ctx.layer. It was calibrated at `layer` only; another
+        layer keeps the same multiple of its own median residual norm. Measuring that decodes
+        a short text in `ctx`, so call it on the worker thread, right after set_layer."""
+        if ctx.layer == self.layer:
+            return self.steer_norm
+        if ctx.layer not in self.layer_steer_norms:
+            self.layer_steer_norms[ctx.layer] = self.steer_norm * self.calibrate(ctx) / self.baseline_norm
+        return self.layer_steer_norms[ctx.layer]
 
 
 def _generation_extension():

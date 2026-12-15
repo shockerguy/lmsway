@@ -2,11 +2,43 @@
 // A wildcard bind address is not something a browser can connect to, so fall back to
 // the host this page was served from.
 const WILDCARD_HOSTS = new Set(['', '0.0.0.0', '::'])
-const envHost = import.meta.env.SERVER_ADDRESS
-const WS_HOST = WILDCARD_HOSTS.has(envHost) ? window.location.hostname : envHost
-const WS_PORT = import.meta.env.PORT || '8000'
-const WS_URL = `ws://${WS_HOST}:${WS_PORT}`
 const RECONNECT_DELAY_MS = 2000
+
+/** Where the server listens: a host name or IP address, and a port. */
+export interface ServerAddress {
+  host: string
+  port: string
+}
+
+/** The server the .env names, which the page connects to unless the user picks another. */
+export function defaultServer(): ServerAddress {
+  const host = import.meta.env.SERVER_ADDRESS
+  return {
+    host: WILDCARD_HOSTS.has(host) ? window.location.hostname : host,
+    port: import.meta.env.PORT || '8000',
+  }
+}
+
+/** The websocket URL of `address`. A host may be given with a ws:// or wss:// scheme. */
+export function serverUrl({ host, port }: ServerAddress): string {
+  let h = host.trim()
+  const scheme = /^wss?:\/\//i.exec(h)?.[0].toLowerCase() ?? 'ws://'
+  h = h.replace(/^wss?:\/\//i, '').replace(/\/+$/, '')
+  if (WILDCARD_HOSTS.has(h)) h = window.location.hostname
+  // An IPv6 address goes in brackets.
+  if (h.includes(':') && !h.startsWith('[')) h = `[${h}]`
+  return `${scheme}${h}:${port.trim()}`
+}
+
+/** Settings of the session the server keeps for this connection; null means its default. */
+export interface SessionConfig {
+  temperature: number | null
+  max_tokens: number | null
+  layer: number | null
+}
+
+/** The connection as the user sees it. `invalid`: the address is not a usable URL. */
+export type ConnectionStatus = 'connecting' | 'open' | 'closed' | 'invalid'
 
 /**
  * Messages the client sends. `epoch` is bumped by the client on every rewind or new prompt;
@@ -27,13 +59,18 @@ export type ClientMessage =
   | { type: 'generate'; epoch: number; count: number; output_text?: string }
   /**
    * Steer generation toward the response's characters [char_start, char_end), counted in
-   * Unicode code points, with strength `alpha` (0 to 2).
+   * Unicode code points, with strength `alpha` (-2 to 2: a negative one steers away from them).
    */
   | { type: 'steer_set'; epoch: number; char_start: number; char_end: number; alpha: number; output_text?: string }
   /** Change the strength of the current steering. */
   | { type: 'steer_alpha'; alpha: number }
   /** Stop steering. */
   | { type: 'steer_clear' }
+  /**
+   * Change this session's sampling temperature, word limit and steering layer. A layer change
+   * also stops steering on the server (without a steer_status): send steer_set again after it.
+   */
+  | ({ type: 'config' } & SessionConfig)
 
 export type ServerMessage =
   | { type: 'ping'; seq: number; ts: number }
@@ -49,27 +86,79 @@ export type ServerMessage =
       char_start?: number
       char_end?: number
       alpha?: number
+      layer?: number
       error?: string
     }
+  /** The answer to config: the settings in effect, and the server's defaults (null if the model failed to load). */
+  | ({
+      type: 'config_status'
+      temperature: number
+      max_tokens: number
+      layer: number | null
+      n_layer: number | null
+      defaults: { temperature: number; max_tokens: number; layer: number } | null
+      error?: string
+    })
 
 export interface SocketListener {
   onOpen?: () => void
   onMessage?: (message: ServerMessage) => void
+  onStatus?: (status: ConnectionStatus) => void
 }
 
-/** A websocket to the server that reconnects when the connection drops. */
+/**
+ * A websocket to the server that reconnects when the connection drops. It also holds the
+ * session config, and sends it first thing on every connection: before the listeners hear
+ * of it and send the prompt and steering, which are then computed under it.
+ */
 export class ServerSocket {
   private ws: WebSocket | undefined
   private retry: number | undefined
   private listeners = new Set<SocketListener>()
+  private config: SessionConfig | undefined
+  url: string
+  status: ConnectionStatus = 'closed'
+
+  constructor(address: ServerAddress = defaultServer()) {
+    this.url = serverUrl(address)
+  }
+
+  /** Connect to another server from now on (or reconnect to the same one). */
+  setServer(address: ServerAddress) {
+    this.close()
+    this.url = serverUrl(address)
+    this.connect()
+  }
+
+  /** Send `config` now if connected, and on every connection from now on. */
+  setConfig(config: SessionConfig) {
+    this.config = config
+    this.send({ type: 'config', ...config })
+  }
+
+  private setStatus(status: ConnectionStatus) {
+    this.status = status
+    this.listeners.forEach((l) => l.onStatus?.(status))
+  }
 
   connect() {
     window.clearTimeout(this.retry)
-    const ws = new WebSocket(WS_URL)
+    let ws: WebSocket
+    try {
+      ws = new WebSocket(this.url)
+    } catch {
+      this.ws = undefined
+      this.setStatus('invalid') // not retried: it would fail the same way
+      return
+    }
     this.ws = ws
+    this.setStatus('connecting')
     // Handlers check `this.ws === ws` so a socket replaced or closed by close() goes quiet.
     ws.onopen = () => {
-      if (this.ws === ws) this.listeners.forEach((l) => l.onOpen?.())
+      if (this.ws !== ws) return
+      if (this.config) ws.send(JSON.stringify({ type: 'config', ...this.config }))
+      this.setStatus('open')
+      this.listeners.forEach((l) => l.onOpen?.())
     }
     ws.onmessage = (event) => {
       if (this.ws !== ws || typeof event.data !== 'string') return
@@ -84,6 +173,7 @@ export class ServerSocket {
     }
     ws.onclose = () => {
       if (this.ws !== ws) return
+      this.setStatus('closed')
       this.retry = window.setTimeout(() => this.connect(), RECONNECT_DELAY_MS)
     }
   }
@@ -93,6 +183,7 @@ export class ServerSocket {
     const ws = this.ws
     this.ws = undefined
     ws?.close()
+    this.setStatus('closed')
   }
 
   /** Returns false (and sends nothing) while the socket is not open. */

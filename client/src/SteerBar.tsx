@@ -1,8 +1,5 @@
+import { MAX_ALPHA, MIN_ALPHA, steerVerb } from './steering'
 import './SteerBar.css'
-
-export const MIN_ALPHA = 0
-export const MAX_ALPHA = 2
-export const DEFAULT_ALPHA = 0.8
 
 /**
  * Steering controls under the output: what generation is steered toward, its strength, and a
@@ -30,7 +27,7 @@ export default function SteerBar({
           <span className="steer-error">Steering failed: {error}</span>
         ) : active ? (
           <>
-            Steering toward <q>{snippet}</q>
+            {steerVerb(alpha)} <q>{snippet}</q>
           </>
         ) : (
           'Select text in the output to steer toward it'

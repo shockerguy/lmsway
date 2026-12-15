@@ -7,16 +7,25 @@
   }
 }
 
+/* The content column under the header: the chat, and the settings sidebar beside it. */
+.app-main {
+  position: relative; /* the sidebar overlays the chat on narrow screens */
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  width: 1126px;
+  max-width: 100%;
+  margin: 0 auto;
+  box-sizing: border-box;
+}
+
 .chat {
   flex: 1;
   display: flex;
   flex-direction: column;
   justify-content: flex-end; /* prompt box + hint sit at the bottom */
   min-height: 0; /* let the chat output shrink to fit, then scroll */
-  width: 1126px;
-  max-width: 100%;
-  margin: 0 auto;
-  box-sizing: border-box;
+  min-width: 0; /* and narrow, so the sidebar pushes it over */
 }
 
 .chat-footer {

@@ -212,3 +212,72 @@ async def edit_carried_by_generate_and_rewind():
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+def test_config_and_negative_steering(runtime):
+    asyncio.run(config_and_negative_steering(runtime))
+
+
+async def config_and_negative_steering(runtime):
+    task, port = await run_server(runtime)
+    try:
+        async with connect(f"ws://127.0.0.1:{port}") as ws:
+            c = Client(ws)
+            # Out-of-range values are clamped; the answer names the defaults.
+            await c.send(type="config", temperature=9.0, max_tokens=0, layer=99)
+            status = await c.recv("config_status")
+            assert status.get("error") is None, status
+            assert status["temperature"] == main.MAX_TEMPERATURE
+            assert status["max_tokens"] == 1
+            assert status["n_layer"] == runtime.n_layer and status["layer"] == runtime.n_layer - 1
+            assert status["defaults"] == {
+                "temperature": runtime.sampling.temperature, "max_tokens": runtime.max_words, "layer": runtime.layer,
+            }
+
+            # The word limit applies to this session's responses.
+            c.epoch = 1
+            await c.send(type="prompt", epoch=1, text="hi", tokens=[])
+            words, ended = await c.words(4, 0)
+            assert ended and len(words) < 4  # the cap counts words as they complete: roughly
+
+            # Null puts the defaults back; a wrong type is reported and changes nothing else.
+            await c.send(type="config", temperature=None, max_tokens=None, layer=None)
+            status = await c.recv("config_status")
+            assert (status["temperature"], status["max_tokens"], status["layer"]) == (
+                runtime.sampling.temperature, runtime.max_words, runtime.layer)
+            await c.send(type="config", layer="two")
+            status = await c.recv("config_status")
+            assert status["error"] and status["layer"] == runtime.layer
+
+            c.epoch = 2
+            await c.send(type="rewind", epoch=2, length=0)
+            words, _ = await c.words(8, 0)
+
+            # A negative strength steers away from the text, and is not clamped to zero.
+            await c.send(type="steer_set", char_start=1, char_end=6, alpha=-1.5)
+            status = await c.recv("steer_status")
+            assert status["active"] and status["alpha"] == -1.5 and status["layer"] == runtime.layer
+            away = await c.logprobs()
+            await c.send(type="steer_alpha", alpha=1.5)
+            status = await c.recv("steer_status")
+            assert status["alpha"] == 1.5
+            toward = await c.logprobs()
+            assert away["digest"] != toward["digest"]
+            await c.send(type="steer_alpha", alpha=-9.0)
+            status = await c.recv("steer_status")
+            assert status["alpha"] == -main.MAX_ALPHA
+
+            # Another layer clears steering, whose vector belonged to the old one; steering
+            # again works there, and generation goes on.
+            await c.send(type="config", layer=1)
+            status = await c.recv("config_status")
+            assert status["layer"] == 1
+            await c.send(type="steer_set", char_start=1, char_end=6, alpha=1.0)
+            status = await c.recv("steer_status")
+            assert status["active"] and status["layer"] == 1 and status.get("error") is None, status
+            more, _ = await c.words(2, len(words))
+            if isinstance(runtime, FakeRuntime):
+                assert more
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

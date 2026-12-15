@@ -31,7 +31,9 @@ Optional environment variables (also read from the repo-root .env):
     LLM_MAX_TOKENS    max tokens to generate (default 4096, or 32768 when thinking); for the
                       websocket it caps the words of a response, which is roughly the same
     STEER_LAYER       layer whose residual stream (l_out-<layer>) is read for steering and
-                      steered; default: half the model's layers (see scripts/sweep_layers.py)
+                      steered; default: half the model's layers (see scripts/sweep_layers.py).
+                      A client can pick another for its own session (see handle_message()),
+                      as it can the temperature and the word limit
     LLM_SESSION_CTX   context size of each websocket session (default 16384 on the GPU,
                       8192 on the CPU); every session has its own context
     LLM_MAX_SESSIONS  most sessions at once (default 4)
@@ -39,6 +41,7 @@ Optional environment variables (also read from the repo-root .env):
     QWEN_REASONING, QWEN_MAX_TOKENS are still read as older names for those two.
 """
 import asyncio
+import dataclasses
 import glob
 import hashlib
 import json
@@ -280,7 +283,8 @@ class Session:
     to "".join(words) + pending.
 
     The session has its own llama.cpp context (created when first needed), whose memory
-    follows (prompt, out) and which holds this session's steering vector.
+    follows (prompt, out) and which holds this session's steering vector. Its sampling, word
+    limit and steering layer start as the runtime's and the client can change them (config).
     """
 
     def __init__(self, ws: ServerConnection, runtime: Runtime):
@@ -302,6 +306,14 @@ class Session:
         self.producer: asyncio.Task | None = None
         self.steer: SteeringVector | None = None
         self.out_stale = False  # `out` is behind `words` (they changed before the model loaded)
+        self.sampling: Sampling = runtime.sampling
+        self.max_words: int = runtime.max_words
+        self.layer: int | None = None  # steering layer; None: the runtime's
+        self.steer_norm: float | None = None  # runtime.steer_norm at the context's layer
+
+    def current_layer(self) -> int:
+        """The steering layer in effect. Call once the model has loaded."""
+        return self.layer if self.layer is not None else self.runtime.layer
 
     # -- the response ------------------------------------------------------------------
 
@@ -371,14 +383,16 @@ class Session:
     # -- steering ----------------------------------------------------------------------
 
     def steering_vector(self) -> np.ndarray | None:
-        return self.steer.scaled(self.runtime.steer_norm) if self.steer else None
+        if not self.steer:
+            return None
+        return self.steer.scaled(self.steer_norm if self.steer_norm is not None else self.runtime.steer_norm)
 
     def steer_status(self, error: str | None = None) -> dict:
         message = {"type": "steer_status", "active": self.steer is not None}
         if self.steer:
             message.update(
                 char_start=self.steer.char_start, char_end=self.steer.char_end, alpha=self.steer.alpha,
-                tokens=self.steer.n_pos, layer=self.runtime.layer,
+                tokens=self.steer.n_pos, layer=self.current_layer(),
             )
         if error:
             message["error"] = error
@@ -388,6 +402,16 @@ class Session:
         async with self.ctx_lock:
             if self.ctx is None:
                 self.ctx = await self.runtime.new_context()
+                self.steer_norm = self.runtime.steer_norm
+            layer = self.current_layer()
+            if self.ctx.layer != layer:
+                ctx, runtime = self.ctx, self.runtime
+
+                def switch():
+                    ctx.set_layer(layer)
+                    return runtime.steer_norm_at(ctx)
+
+                self.steer_norm = await runtime.run(switch)
             return self.ctx
 
     async def close(self):
@@ -482,7 +506,7 @@ class Session:
         """Generate words ahead of the client until LOOKAHEAD are buffered or the model ends."""
         runtime = self.runtime
         while self.epoch == epoch and self.wants_more():
-            if len(self.words) >= runtime.max_words:
+            if len(self.words) >= self.max_words:
                 self.finish()
                 self.wake.set()
                 break
@@ -491,6 +515,7 @@ class Session:
                 ids, mark = self._ids()
                 history = self.out.ids[-64:]
                 vec = self.steering_vector()
+                sampling = self.sampling
 
                 def step():
                     # One token per call: a cancelled producer loses at most the token sampled
@@ -499,7 +524,7 @@ class Session:
                         return None
                     ctx.set_cvec(vec)
                     ctx.sync(ids, mark=mark)
-                    return ctx.sample(history, runtime.sampling)
+                    return ctx.sample(history, sampling)
 
                 token = await runtime.run(step)
             except Exception as e:  # noqa: BLE001 - anything but GenerationError is a bug: say so
@@ -559,7 +584,9 @@ def is_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and np.isfinite(value)
 
 
-MAX_ALPHA = 4.0  # the client's slider goes to 2
+MAX_ALPHA = 4.0  # either way: the client's slider goes from -2 to 2
+MAX_TEMPERATURE = 2.0
+MAX_WORDS_LIMIT = 32768  # most words a client can ask a response to be capped at
 
 
 async def handle_message(session: Session, raw: str | bytes):
@@ -583,7 +610,7 @@ async def handle_message(session: Session, raw: str | bytes):
     {"type": "steer_set", "char_start": a, "char_end": b, "alpha": x, "output_text"?: s, "epoch"?: e}
         steer generation toward the response's characters [a, b): their mean activation at the
         steering layer minus that of the rest of the response, normalized and scaled by
-        alpha times the model's typical residual norm. Words already generated ahead of the
+        alpha times the model's typical residual norm. A negative alpha steers away from them. Words already generated ahead of the
         client are dropped, so everything the client receives from now on is steered.
     {"type": "steer_alpha", "alpha": x}
         rescale the current steering vector without recomputing it
@@ -591,6 +618,16 @@ async def handle_message(session: Session, raw: str | bytes):
         stop steering; the context is re-decoded without it from where it started
     Each is answered with {"type": "steer_status", "active", "char_start", "char_end",
     "alpha", "tokens", "layer", "error"?}.
+
+    Settings of this session (each key optional; null puts the server's default back):
+    {"type": "config", "temperature"?: t, "max_tokens"?: n, "layer"?: l}
+        sample at temperature t (0 to 2; 0 is greedy), cap responses at n words, and steer
+        and read activations at layer l (1 to n_layer - 1). Words generated ahead under the
+        old settings are dropped. A layer change also clears steering (its vector belongs to
+        the old layer), without a steer_status: the client steers again if it wants to.
+        Waits for the model to load, then answers with {"type": "config_status",
+        "temperature", "max_tokens", "layer", "n_layer", "defaults": {"temperature",
+        "max_tokens", "layer"}, "error"?}.
 
     Inspection (used by tests and scripts/):
     {"type": "logprobs", "top"?: k, "targets"?: [s, ...]}
@@ -615,6 +652,9 @@ async def handle_message(session: Session, raw: str | bytes):
 
     if kind in ("steer_set", "steer_alpha", "steer_clear", "logprobs"):
         await handle_steering(session, kind, msg, text)
+        return
+    if kind == "config":
+        await handle_config(session, msg)
         return
 
     if not is_int(msg.get("epoch")):
@@ -645,13 +685,13 @@ async def handle_steering(session: Session, kind: str, msg: dict, text: str | No
             a, b, alpha = msg.get("char_start"), msg.get("char_end"), msg.get("alpha", 0.8)
             if not (is_int(a) and is_int(b) and is_number(alpha)):
                 raise ValueError("steer_set needs integer char_start and char_end and a numeric alpha")
-            await session.set_steering(a, b, min(max(float(alpha), 0.0), MAX_ALPHA))
+            await session.set_steering(a, b, min(max(float(alpha), -MAX_ALPHA), MAX_ALPHA))
         elif kind == "steer_alpha":
             alpha = msg.get("alpha")
             if not is_number(alpha):
                 raise ValueError("steer_alpha needs a numeric alpha")
             if session.steer:
-                session.steer.alpha = min(max(float(alpha), 0.0), MAX_ALPHA)
+                session.steer.alpha = min(max(float(alpha), -MAX_ALPHA), MAX_ALPHA)
         elif kind == "steer_clear":
             session.steer = None
         else:
@@ -672,6 +712,66 @@ async def handle_steering(session: Session, kind: str, msg: dict, text: str | No
             return
     session.wake.set()
     await session.send(session.steer_status(error))
+
+
+UNSET = object()
+
+
+async def handle_config(session: Session, msg: dict):
+    runtime = session.runtime
+    errors = []
+
+    temperature = msg.get("temperature", UNSET)
+    if temperature is None:
+        session.sampling = runtime.sampling
+    elif is_number(temperature):
+        t = min(max(float(temperature), 0.0), MAX_TEMPERATURE)
+        session.sampling = dataclasses.replace(runtime.sampling, temperature=t, greedy=runtime.sampling.greedy or t == 0)
+    elif temperature is not UNSET:
+        errors.append("temperature must be a number")
+
+    max_words = msg.get("max_tokens", UNSET)
+    if max_words is None:
+        session.max_words = runtime.max_words
+    elif is_int(max_words):
+        session.max_words = min(max(max_words, 1), MAX_WORDS_LIMIT)
+    elif max_words is not UNSET:
+        errors.append("max_tokens must be an integer")
+
+    layer = msg.get("layer", UNSET)
+    if not (layer is UNSET or layer is None or is_int(layer)):
+        errors.append("layer must be an integer")
+        layer = UNSET
+
+    session.drop_lookahead()  # generated under the old settings
+
+    # The layer's range is the model's, known once it has loaded.
+    await runtime.ready.wait()
+    if runtime.error:
+        errors.append(runtime.error)
+        await session.send({
+            "type": "config_status", "temperature": session.sampling.temperature,
+            "max_tokens": session.max_words, "layer": None, "n_layer": None, "defaults": None,
+            "error": "; ".join(errors),
+        })
+        return
+    if layer is not UNSET:
+        before = session.current_layer()
+        session.layer = None if layer is None else max(1, min(runtime.n_layer - 1, layer))
+        if session.current_layer() != before:
+            session.steer = None  # its vector belongs to the old layer
+            session.drop_lookahead()
+    status = {
+        "type": "config_status",
+        "temperature": session.sampling.temperature,
+        "max_tokens": session.max_words,
+        "layer": session.current_layer(),
+        "n_layer": runtime.n_layer,
+        "defaults": {"temperature": runtime.sampling.temperature, "max_tokens": runtime.max_words, "layer": runtime.layer},
+    }
+    if errors:
+        status["error"] = "; ".join(errors)
+    await session.send(status)
 
 
 async def ping_loop(ws: ServerConnection):
