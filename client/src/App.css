@@ -72,6 +72,41 @@
   }
 }
 
+/* Beside the prompt, on its last line like the auto switch. */
+.chatbox-count {
+  flex: none;
+  align-self: flex-end;
+  margin: 10px 0 10px 12px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.chatbox-clear {
+  flex: none;
+  align-self: flex-end;
+  margin: 7px 0 7px 12px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  transition: border-color 0.2s, color 0.2s;
+
+  &:hover:not(:disabled) {
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  &:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+}
+
 .chat-hint {
   font-size: 13px;
   color: var(--text);

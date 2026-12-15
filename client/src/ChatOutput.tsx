@@ -1,5 +1,6 @@
 import {
   Fragment,
+  memo,
   useEffect,
   useEffectEvent,
   useLayoutEffect,
@@ -26,6 +27,14 @@ import './ChatOutput.css'
 
 /** Tokens requested from the server at a time while the text is catching up with the bar. */
 const BATCH_SIZE = 4
+/**
+ * In auto mode the bar always wants more, so requests are kept this far ahead of what has
+ * arrived instead of waiting for each batch to render: generation streams without a round
+ * trip's pause per batch.
+ */
+const AUTO_AHEAD = 32
+/** Tokens per memoized run of the text: a new token re-renders only the run it lands in. */
+const RUN_SIZE = 64
 /** Height of one line of output, in pixels. The bar and the scroll position only ever stop on a multiple of it. */
 const LINE_HEIGHT = 27
 /** Blank lines always kept visible below the bar, so it never sits on the bottom edge of the box. */
@@ -93,7 +102,49 @@ function contentBottom(content: HTMLElement): number {
 
 /** The element of each token, in order (a word's separator space is not one). */
 function tokenElements(content: HTMLElement): NodeListOf<HTMLElement> {
-  return content.querySelectorAll<HTMLElement>(':scope > [data-tok]')
+  return content.querySelectorAll<HTMLElement>(':scope > .chat-output-para > [data-tok]')
+}
+
+/** [start, end) of each paragraph: the tokens up to and including a newline, or to the end. */
+function paragraphs(tokens: string[]): [number, number][] {
+  const out: [number, number][] = []
+  let start = 0
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i] === NEWLINE) {
+      out.push([start, i + 1])
+      start = i + 1
+    }
+  }
+  if (start < tokens.length) out.push([start, tokens.length])
+  return out
+}
+
+/**
+ * Where the DOM point (`node`, `offset`) falls in tokens.join(''), read from the token element
+ * it is in rather than by walking the whole box; null when it is not inside a token's text
+ * (the caller then reads the box). Only valid while the box shows exactly `tokens`.
+ */
+function pointOffset(node: Node, offset: number, tokens: string[], offsets: number[]): number | null {
+  if (node.nodeType !== Node.TEXT_NODE) return null
+  let el = node.parentElement
+  if (el?.tagName === 'MARK') el = el.parentElement
+  if (!el) return null
+  if (el.dataset.sep !== undefined) {
+    const i = +el.dataset.sep
+    if (tokens[i] === undefined) return null
+    return offsets[i] + (offset > 0 ? leadOf(tokens[i]).length : 0)
+  }
+  if (el.dataset.tok === undefined || el.dataset.break !== undefined) return null
+  const i = +el.dataset.tok
+  if (tokens[i] === undefined) return null
+  // The word's text nodes, in order: around and inside the steered <mark>, if any.
+  let within = 0
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+  for (let t = walker.nextNode(); t; t = walker.nextNode()) {
+    if (t === node) return offsets[i] + leadOf(tokens[i]).length + within + offset
+    within += t.textContent?.length ?? 0
+  }
+  return null
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -145,6 +196,30 @@ function renderToken(tokens: string[], i: number, start: number, mark: Span | nu
       </span>
     </Fragment>
   )
+}
+
+interface RunProps {
+  tokens: string[]
+  start: number
+  end: number
+  offsets: number[]
+  /** The steered span, if it overlaps these tokens. */
+  mark: Span | null
+}
+
+/** Tokens [start, end) of the text. */
+const TokenRun = memo(function TokenRun({ tokens, start, end, offsets, mark }: RunProps) {
+  const out = []
+  for (let i = start; i < end; i++) out.push(renderToken(tokens, i, offsets[i], mark))
+  return out
+}, sameRun)
+
+/** Whether a run would render the same: same tokens (and the one before, which a newline looks at), offsets and mark. */
+function sameRun(a: RunProps, b: RunProps): boolean {
+  if (a.start !== b.start || a.end !== b.end || a.mark !== b.mark) return false
+  if (a.offsets[a.start] !== b.offsets[b.start]) return false
+  for (let i = Math.max(0, a.start - 1); i < a.end; i++) if (a.tokens[i] !== b.tokens[i]) return false
+  return true
 }
 
 interface Live {
@@ -214,6 +289,12 @@ interface Live {
   alphaTimer: number
   /** Auto mode: the bar follows the end of the text, so generation goes on until the response ends. */
   auto: boolean
+  /** Tokens arrived but not yet rendered are rendered together on this frame (or timer), or 0. */
+  tokenFlush: number
+  /** How many tokens the last render put in the box. */
+  rendered: number
+  /** A selectionchange is waiting for the next frame to be read, or 0. */
+  selectionFrame: number
 }
 
 /**
@@ -234,6 +315,9 @@ interface Live {
  * until the response ends (or reaches the word limit). Taking hold of the bar (a click, a
  * drag or a key) turns auto mode off, so the bar stays wherever it is put.
  *
+ * Bumping `clearSignal` clears the response and the prompt the server has (the caller
+ * empties the input box), keeping steering: the next prompt is generated under it.
+ *
  * `config` is the session config last given to the socket: when it changes, generation goes
  * on afresh from the end of the text under the new settings (and steering is computed again
  * if the steering layer changed, as the server drops it then).
@@ -244,9 +328,11 @@ export default function ChatOutput({
   alpha,
   config,
   auto,
+  clearSignal,
   onAutoChange,
   onAlphaChange,
   onSteerChange,
+  onTokenCount,
 }: {
   socket: ServerSocket
   prompt: string
@@ -255,6 +341,10 @@ export default function ChatOutput({
   config: SessionConfig
   /** Generate on by itself until the response ends. */
   auto: boolean
+  /** Bumped to clear the response and the prompt (but not steering). */
+  clearSignal: number
+  /** Told how many tokens the response has, whenever that changes. */
+  onTokenCount: (count: number) => void
   /** Asks for auto mode off: the user took hold of the bar. */
   onAutoChange: (auto: boolean) => void
   onAlphaChange: (alpha: number) => void
@@ -276,6 +366,8 @@ export default function ChatOutput({
   const [rewindY, setRewindY] = useState<number | null>(null)
   // Bumped to render the text afresh after the user edited it: the edited DOM is not React's.
   const [editKey, setEditKey] = useState(0)
+  // The editKey whose content has been laid out in full once (see the effect below).
+  const [settledKey, setSettledKey] = useState(-1)
   const [mark, setMark] = useState<Span | null>(null)
   // While an edit moved the steered span, its old highlight would sit on the wrong text. It is
   // hidden with an attribute outside the editable element: while the user edits, React must not
@@ -318,6 +410,9 @@ export default function ChatOutput({
     alpha,
     alphaTimer: 0,
     auto,
+    tokenFlush: 0,
+    rendered: 0,
+    selectionFrame: 0,
   })
   const frameRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -358,11 +453,11 @@ export default function ChatOutput({
       s.outstanding = 0
       setMaxY(Infinity)
     }
-    const text = readBox().text
     if (s.editMark) {
       // An edit after the steered span leaves it be; one before it moves it; one inside it
-      // makes it stale. The highlight comes back (moved) when the edit is read back.
-      s.mark = adjustSpan(s.editMark, s.editBase, text)
+      // makes it stale. The highlight comes back (moved) when the edit is read back. (Reading
+      // the box walks all of it: only done when there is a span to follow.)
+      s.mark = adjustSpan(s.editMark, s.editBase, readBox().text)
       setMarkHidden(s.mark?.start !== s.editMark.start)
     }
     // Keep what is being typed above the bar, where it can be seen.
@@ -504,12 +599,24 @@ export default function ChatOutput({
 
   /** If the text stops short of what the bar needs, ask the server for more. */
   function pump() {
+    autoAdvance()
     const s = live.current
     const content = contentRef.current
     // While the user is editing, nothing generates until they move the bar (see commitEdit()).
-    if (!content || !s.prompt || s.ended || s.outstanding > 0 || s.dirty || !socket.isOpen) return
+    if (!content || !s.prompt || s.ended || s.dirty || !socket.isOpen) return
+    if (s.auto) {
+      // The bar follows the text whatever arrives: keep the requests ahead of it.
+      if (s.outstanding > AUTO_AHEAD / 2) return
+      const count = AUTO_AHEAD - s.outstanding
+      if (socket.send(withText({ type: 'generate' as const, epoch: s.epoch, count }))) {
+        s.outstanding += count
+        s.pendingText = null
+      }
+      return
+    }
+    if (s.outstanding > 0) return
     // Wait until the tokens we hold are on screen, otherwise the measurement is stale.
-    if (tokenElements(content).length !== s.tokens.length) return
+    if (s.rendered !== s.tokens.length) return
     if (contentBottom(content) >= reach(s.barY) - LINE_HEIGHT / 2) return
     if (socket.send(withText({ type: 'generate' as const, epoch: s.epoch, count: BATCH_SIZE }))) {
       s.outstanding = BATCH_SIZE
@@ -519,7 +626,8 @@ export default function ChatOutput({
 
   /**
    * Auto mode: move the bar down to the end of the text, which pump() then asks to go a line
-   * further. Called whenever the text grows, so it keeps going until the response ends. Leaves
+   * further. pump() calls it, after every render among other times, so it keeps going until
+   * the response ends. Leaves
    * the bar be while it is held, rewinding or the text is being edited. The box scrolls along
    * if the bar was in view.
    */
@@ -529,7 +637,7 @@ export default function ChatOutput({
     const scroller = scrollRef.current
     if (!s.auto || !content || !scroller || !s.prompt || s.ended || s.dirty) return
     if (s.grab !== null || s.rewindY !== null) return
-    if (tokenElements(content).length !== s.tokens.length) return // not on screen yet
+    if (s.rendered !== s.tokens.length) return // not on screen yet
     // At least the first line: with the bar at the top no text is wanted at all.
     const end = Math.max(LINE_HEIGHT, ceilLine(contentBottom(content)))
     if (end <= s.barY) return
@@ -560,7 +668,17 @@ export default function ChatOutput({
    */
   function resendSteering(reason: string) {
     const s = live.current
-    if (!s.prompt) return
+    if (!s.prompt) {
+      // Cleared: the text the vector came from is gone, so it cannot be rebuilt.
+      if (s.steer || s.pendingSteer) {
+        s.steer = s.pendingSteer = null
+        s.mark = s.editMark = null
+        setMark(null)
+        setSteerSnippet(null)
+        setSteerError(`${reason}, and the text it steered toward was cleared: select text to steer again`)
+      }
+      return
+    }
     const text = s.tokens.join('')
     if (!s.pendingSteer) {
       if (!s.steer) return
@@ -581,6 +699,20 @@ export default function ChatOutput({
       char_end: toCodePoints(text, span.end),
       alpha: s.alpha,
     })
+  }
+
+  /**
+   * Render the tokens that arrived, once per frame however many came: tokens stream in far
+   * faster than they are worth rendering one by one. A hidden tab gets no frames, so a timer.
+   */
+  function scheduleTokens() {
+    const s = live.current
+    if (s.tokenFlush) return
+    const flush = () => {
+      s.tokenFlush = 0
+      setTokens(s.tokens)
+    }
+    s.tokenFlush = document.hidden ? -window.setTimeout(flush, 0) : requestAnimationFrame(flush)
   }
 
   // -- scrolling ---------------------------------------------------------------------------
@@ -829,8 +961,7 @@ export default function ChatOutput({
   // latest render without making the effects re-subscribe.
 
   const handleOpen = useEffectEvent(() => {
-    if (!live.current.prompt) return
-    sendPrompt()
+    if (live.current.prompt) sendPrompt()
     resendSteering('the connection dropped')
   })
 
@@ -838,7 +969,11 @@ export default function ChatOutput({
   const handleConfigChanged = useEffectEvent((layerChanged: boolean) => {
     const s = live.current
     // A new connection is sent the prompt and steering again anyway.
-    if (!s.prompt || !socket.isOpen) return
+    if (!socket.isOpen) return
+    if (!s.prompt) {
+      if (layerChanged) resendSteering('the steering layer changed') // which drops it, if cleared
+      return
+    }
     if (s.dirty) {
       // Mid-edit the span's offsets are not the server's: steering cannot be rebuilt now.
       // Nothing else to do: the edit, once committed, goes on from the edited text.
@@ -861,6 +996,39 @@ export default function ChatOutput({
     if (socket.send(withText({ type: 'rewind' as const, epoch: s.epoch, length: s.tokens.length }))) s.pendingText = null
     if (layerChanged) resendSteering('the steering layer changed')
     pump()
+  })
+
+  /**
+   * Clear the response and the prompt, at once and on the server too. Steering stays: its
+   * vector is the server's, and the next prompt is generated under it. Its highlight goes
+   * with the text.
+   */
+  const handleClear = useEffectEvent(() => {
+    const s = live.current
+    stopDragFrames()
+    if (s.dirty) {
+      s.dirty = false
+      setEditKey((key) => key + 1) // the edited DOM is the browser's: render the box afresh
+    }
+    s.prompt = '' // the caller empties the input box, which then settles on the same
+    s.epoch = nextEpoch()
+    s.outstanding = 0
+    s.ended = false
+    s.tokens = []
+    s.pendingText = null
+    s.mark = s.editMark = null
+    s.barY = 0
+    setTokens([])
+    setEnded(false)
+    setError(null)
+    setMaxY(Infinity)
+    setMark(null)
+    setMarkHidden(false)
+    setSelection(null)
+    setBarY(0)
+    setTrackFloor(0)
+    jumpScroll(0)
+    socket.send({ type: 'prompt', epoch: s.epoch, text: '', tokens: [] })
   })
 
   const handleAlphaProp = useEffectEvent((value: number) => changeAlpha(value))
@@ -905,7 +1073,7 @@ export default function ChatOutput({
       if (s.dirty || message.epoch !== s.epoch || message.index !== s.tokens.length) return
       s.outstanding = Math.max(0, s.outstanding - 1)
       s.tokens = [...s.tokens, message.text]
-      setTokens(s.tokens)
+      scheduleTokens()
     } else if (message.type === 'end') {
       if (message.epoch !== s.epoch) return
       s.outstanding = 0
@@ -931,18 +1099,13 @@ export default function ChatOutput({
       setBarHeight(s.barHeight)
     }
     syncBar()
-    autoAdvance()
     pump()
   })
 
-  const handleRendered = useEffectEvent(() => {
-    autoAdvance()
-    pump()
-  })
+  const handleRendered = useEffectEvent(() => pump())
 
   const handleAutoProp = useEffectEvent((value: boolean) => {
     live.current.auto = value
-    autoAdvance()
     pump()
   })
 
@@ -996,12 +1159,17 @@ export default function ChatOutput({
       setSelection(null)
       return
     }
-    const {
-      offsets: [start, end],
-    } = readBox([
-      { node: range.startContainer, offset: range.startOffset },
-      { node: range.endContainer, offset: range.endOffset },
-    ])
+    const s = live.current
+    // Unedited, each end is found from its own token; otherwise the box is read.
+    const offsets = s.dirty ? null : tokenOffsets(s.tokens)
+    let start = offsets && pointOffset(range.startContainer, range.startOffset, s.tokens, offsets)
+    let end = offsets && pointOffset(range.endContainer, range.endOffset, s.tokens, offsets)
+    if (start === null || end === null) {
+      ;[start, end] = readBox([
+        { node: range.startContainer, offset: range.startOffset },
+        { node: range.endContainer, offset: range.endOffset },
+      ]).offsets
+    }
     if (start === null || end === null || end <= start) {
       setSelection(null)
       return
@@ -1012,7 +1180,15 @@ export default function ChatOutput({
   })
 
   useEffect(() => {
-    const onSelectionChange = () => handleSelectionChange()
+    // A drag fires many per frame: read the selection once a frame.
+    const s = live.current
+    const onSelectionChange = () => {
+      if (s.selectionFrame) return
+      s.selectionFrame = requestAnimationFrame(() => {
+        s.selectionFrame = 0
+        handleSelectionChange()
+      })
+    }
     document.addEventListener('selectionchange', onSelectionChange)
     return () => document.removeEventListener('selectionchange', onSelectionChange)
   }, [])
@@ -1028,6 +1204,16 @@ export default function ChatOutput({
   useEffect(() => handleAlphaProp(alpha), [alpha])
 
   useEffect(() => handleAutoProp(auto), [auto])
+
+  const lastClear = useRef(clearSignal)
+  useEffect(() => {
+    if (clearSignal === lastClear.current) return
+    lastClear.current = clearSignal
+    handleClear()
+  }, [clearSignal])
+
+  const reportCount = useEffectEvent((count: number) => onTokenCount(count))
+  useEffect(() => reportCount(tokens.length), [tokens.length])
 
   useEffect(() => reportSteer(steerSnippet, steerError), [steerSnippet, steerError])
 
@@ -1045,6 +1231,16 @@ export default function ChatOutput({
     const timer = window.setTimeout(() => handlePromptSettled(), PROMPT_DELAY_MS)
     return () => window.clearTimeout(timer)
   }, [prompt])
+
+  // A new content element (editKey) is laid out in full before off-screen paragraphs may be
+  // skipped: each paragraph then remembers its real height (contain-intrinsic-size: auto)
+  // rather than standing in at one line, which would move the text under the bar.
+  useEffect(() => {
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => setSettledKey(editKey))
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [editKey])
 
   // Observed again after an edit, which renders a new content element (editKey).
   useEffect(() => {
@@ -1083,6 +1279,9 @@ export default function ChatOutput({
     return () => {
       cancelAnimationFrame(s.frame)
       cancelAnimationFrame(s.scrollFrame)
+      cancelAnimationFrame(s.selectionFrame)
+      if (s.tokenFlush > 0) cancelAnimationFrame(s.tokenFlush)
+      else window.clearTimeout(-s.tokenFlush)
       window.clearTimeout(s.alphaTimer)
     }
   }, [])
@@ -1090,6 +1289,7 @@ export default function ChatOutput({
   // A token landing on the current line does not change the text's height, so the
   // observer stays quiet; check after every render whether the text still falls short.
   useEffect(() => {
+    live.current.rendered = tokens.length
     handleRendered()
   }, [tokens])
 
@@ -1180,9 +1380,24 @@ export default function ChatOutput({
               role="textbox"
               aria-multiline="true"
               aria-label="Output (editable)"
+              data-settled={settledKey === editKey || undefined}
               onInput={handleInput}
             >
-              {tokens.map((_, i) => renderToken(tokens, i, offsets[i], mark))}
+              {/* Paragraphs are blocks the browser skips laying out and painting while they are
+                  off screen (content-visibility); within one, tokens render in memoized runs. */}
+              {paragraphs(tokens).map(([ps, pe]) => {
+                const runs = []
+                for (let r = ps; r < pe; r += RUN_SIZE) {
+                  const re = Math.min(r + RUN_SIZE, pe)
+                  const runMark = mark && mark.start < offsets[re] && mark.end > offsets[r] ? mark : null
+                  runs.push(<TokenRun key={r} tokens={tokens} start={r} end={re} offsets={offsets} mark={runMark} />)
+                }
+                return (
+                  <span key={ps} className="chat-output-para">
+                    {runs}
+                  </span>
+                )
+              })}
             </div>
           </div>
 

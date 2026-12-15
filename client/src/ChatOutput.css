@@ -43,6 +43,20 @@
   display: inline-block;
 }
 
+/* A paragraph (up to and including a line break). Off screen the browser skips its layout and
+   painting, keeping the size it last had: a long output costs little more than what is in
+   view. Its DOM stays, so selecting, copying and editing across it work as ever.
+   Only once its height is known: the last paragraph, still growing, is always laid out (the
+   bar measures it), and a freshly rendered box is laid out in full first (data-settled). */
+.chat-output-para {
+  display: block;
+  contain-intrinsic-size: auto 27px; /* one line (LINE_HEIGHT) until it has been laid out */
+}
+
+.chat-output-content[data-settled] > .chat-output-para:not(:last-child) {
+  content-visibility: auto;
+}
+
 /* A line break: a block ends the current line (given a line's height when it leaves a blank one). */
 .chat-output-break {
   display: block;

@@ -76,10 +76,21 @@ class Sampling:
 
 def common_prefix(a: list, b: list) -> int:
     n = min(len(a), len(b))
-    i = 0
-    while i < n and a[i] == b[i]:
-        i += 1
-    return i
+    # Called for every generated token with the whole context: usually one list is a prefix
+    # of the other, which a slice comparison (in C) settles without a Python loop. Otherwise
+    # halve the range until the first difference is found.
+    if a[:n] == b[:n]:
+        return n
+    lo, hi = 0, n  # a[:lo] == b[:lo], a[:hi] != b[:hi]
+    while hi - lo > 64:
+        mid = (lo + hi) // 2
+        if a[lo:mid] == b[lo:mid]:
+            lo = mid
+        else:
+            hi = mid
+    while a[lo] == b[lo]:
+        lo += 1
+    return lo
 
 
 def log_softmax(logits: np.ndarray) -> np.ndarray:

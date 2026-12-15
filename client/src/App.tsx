@@ -30,6 +30,9 @@ function App() {
   const [sentConfig, setSentConfig] = useState<SessionConfig>(settings.config)
   const configTimer = useRef(0)
 
+  const [clearSignal, setClearSignal] = useState(0)
+  const [tokenCount, setTokenCount] = useState(0)
+
   const [steer, setSteer] = useState<{ snippet: string | null; error: string | null }>({ snippet: null, error: null })
 
   useEffect(() => {
@@ -93,6 +96,8 @@ function App() {
             alpha={settings.alpha}
             config={sentConfig}
             auto={settings.auto}
+            clearSignal={clearSignal}
+            onTokenCount={setTokenCount}
             onAutoChange={(auto) => update({ ...settings, auto })}
             onAlphaChange={(alpha) => update({ ...settings, alpha })}
             onSteerChange={(snippet, error) => setSteer({ snippet, error })}
@@ -108,6 +113,21 @@ function App() {
                 onChange={(e) => setInput(e.target.value)}
                 autoFocus
               />
+              <span className="chatbox-count" title="Tokens in the response: words and line breaks, as the output counts them">
+                {tokenCount.toLocaleString()} {tokenCount === 1 ? 'token' : 'tokens'}
+              </span>
+              <button
+                type="button"
+                className="chatbox-clear"
+                title="Clear the prompt and the response (steering stays)"
+                disabled={!input && tokenCount === 0}
+                onClick={() => {
+                  setInput('')
+                  setClearSignal((n) => n + 1)
+                }}
+              >
+                Clear
+              </button>
               <AutoToggle compact auto={settings.auto} onChange={(auto) => update({ ...settings, auto })} />
             </div>
             <p className="chat-hint">Drag the bar down to generate and up to take text back. Edit the output in place, or select part of it to steer toward it</p>

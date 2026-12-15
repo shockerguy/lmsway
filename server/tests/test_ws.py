@@ -281,3 +281,57 @@ async def config_and_negative_steering(runtime):
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+def test_clearing_the_prompt_keeps_steering():
+    asyncio.run(clearing_the_prompt_keeps_steering())
+
+
+async def clearing_the_prompt_keeps_steering():
+    """The client's Clear sends an empty prompt: the response goes, the steering vector stays."""
+    runtime = FakeRuntime()
+    task, port = await run_server(runtime)
+    try:
+        async with connect(f"ws://127.0.0.1:{port}") as ws:
+            c = Client(ws)
+            c.epoch = 1
+            await c.send(type="prompt", epoch=1, text="hi", tokens=[])
+            await c.words(8, 0)
+            await c.send(type="steer_set", char_start=1, char_end=6, alpha=1.0)
+            assert (await c.recv("steer_status"))["active"]
+            c.epoch = 2
+            await c.send(type="prompt", epoch=2, text="", tokens=[])
+            words, ended = await c.words(4, 0)
+            assert words == [] and ended
+            c.epoch = 3
+            await c.send(type="prompt", epoch=3, text="again", tokens=[])
+            words, _ = await c.words(4, 0)
+            assert words
+            await c.send(type="steer_alpha", alpha=1.5)
+            status = await c.recv("steer_status")
+            assert status["active"] and status["alpha"] == 1.5
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def test_full_context_is_reported():
+    asyncio.run(full_context_is_reported())
+
+
+async def full_context_is_reported():
+    """A response that fills the session's context ends with an error saying so, not silently."""
+    runtime = FakeRuntime(session_ctx=400)  # room for the calibration text, not the whole placeholder
+    task, port = await run_server(runtime)
+    try:
+        async with connect(f"ws://127.0.0.1:{port}") as ws:
+            c = Client(ws)
+            await c.send(type="prompt", epoch=1, text="hi", tokens=[])
+            await c.send(type="generate", epoch=1, count=64)
+            error = await c.recv("error")
+            assert error["epoch"] == 1 and "context is full (400 tokens" in error["message"]
+            end = await c.recv("end")
+            assert end["epoch"] == 1 and 0 < end["length"] < runtime.max_words - 1
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

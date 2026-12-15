@@ -537,7 +537,18 @@ class Session:
                 break
             if self.epoch != epoch:
                 break
-            if token is None or runtime.is_eog(token):
+            if token is None:
+                # The session's context holds no more: say so, rather than end as if done.
+                n_ctx = ctx.n_ctx
+                print(f"context full ({n_ctx} tokens)", file=sys.stderr, flush=True)
+                await self.send({"type": "error", "epoch": epoch, "message": (
+                    f"the context is full ({n_ctx} tokens of prompt and response; "
+                    "LLM_SESSION_CTX on the server sets it)"
+                )})
+                self.finish()
+                self.wake.set()
+                break
+            if runtime.is_eog(token):
                 self.finish()
                 self.wake.set()
                 break
