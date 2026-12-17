@@ -150,10 +150,11 @@ async def edit_steer_generate_clear(runtime):
             await c.send(type="steer_alpha", alpha=2.0)
             await c.recv("steer_status")
 
-            # Incremental generation continues after the edited text, under steering.
+            # Incremental generation continues after the edited text, under steering, without an
+            # error (words() fails on one). The text is a finished sentence, so the model may as
+            # well end the response there as go on.
             more, ended = await c.words(4, n_words)
-            if not isinstance(runtime, FakeRuntime):
-                assert more and not ended
+            assert more or ended
 
             # Clearing steering restores the exact baseline logits for the same text.
             await c.send(type="rewind", epoch=3, length=n_words)
@@ -263,7 +264,7 @@ async def config_and_negative_steering(runtime):
             assert status["alpha"] == 1.5
             toward = await c.logprobs()
             assert away["digest"] != toward["digest"]
-            await c.send(type="steer_alpha", alpha=-9.0)
+            await c.send(type="steer_alpha", alpha=-99.0)
             status = await c.recv("steer_status")
             assert status["alpha"] == -main.MAX_ALPHA
 

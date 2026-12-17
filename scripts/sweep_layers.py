@@ -4,8 +4,9 @@
 For every candidate layer between 30% and 70% of the model's depth, and for each of five
 contrastive style pairs (concise technical vs vivid narrative, plain vs pirate, casual vs
 legal, somber vs joyful, modern vs archaic), this builds a steering vector the way the app
-does (a response holding both passages, with the styled one highlighted) and measures, over
-a neutral response teacher-forced with the vector added:
+does (a response holding both passages, the styled one highlighted, contrasted with the
+reference passages) and measures, over a few neutral responses teacher-forced with the
+vector added:
 
     target shift   how much more probability goes to words typical of the style
                    (mean log of their probability mass, steered minus unsteered)
@@ -34,7 +35,7 @@ os.environ.setdefault("STEER_NORM", "1")  # the sweep sets its own strengths: sk
 import numpy as np  # noqa: E402
 
 import main  # noqa: E402
-from calibration import STYLE_PAIRS, first_tokens, measure, perplexity_ratio, style_vector  # noqa: E402
+from calibration import MAX_DRIFT_NATS, STYLE_PAIRS, first_tokens, measure, perplexity_ratio, style_vector  # noqa: E402
 
 
 def parse_layers(spec: str | None, n_layer: int) -> list[int]:
@@ -49,7 +50,9 @@ def main_():
     parser.add_argument("--layers", help="range of layers to try, e.g. 7-17 (default: 30%%-70%% of the depth)")
     parser.add_argument("--strength", type=float, default=0.5,
                         help="steering vector length as a fraction of the layer's median residual norm")
-    parser.add_argument("--max-ppl", type=float, default=2.0, help="largest acceptable mean perplexity ratio")
+    parser.add_argument("--max-ppl", type=float, default=round(math.exp(MAX_DRIFT_NATS), 2),
+                        help="largest acceptable mean perplexity ratio (default: what the server "
+                             "calibrates the top of the slider to)")
     parser.add_argument("--json", help="also write the results to this file")
     args = parser.parse_args()
 
@@ -69,7 +72,7 @@ def main_():
     for layer in layers:
         ctx = runtime.new_layer_context(layer)
         try:
-            norm = runtime.calibrate(ctx)
+            norm = runtime.reference(ctx).norm
             row = {"layer": layer, "norm": norm, "pairs": []}
             for pair in STYLE_PAIRS:
                 targets = first_tokens(runtime, pair.targets)

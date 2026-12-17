@@ -104,20 +104,23 @@ class SteeringVector:
     char_start: int
     char_end: int
     n_pos: int  # highlighted tokens it was computed from
-    n_neg: int  # other response tokens it was contrasted with (0: no contrast)
+    n_neg: int  # other response tokens it was contrasted with (0: none, or the neutral reference)
 
     def scaled(self, baseline_norm: float) -> np.ndarray:
         return (self.unit * (self.alpha * baseline_norm)).astype(np.float32)
 
 
 def compute_steering_vector(rows: np.ndarray, spans: list[tuple[int, int]], char_start: int,
-                            char_end: int, alpha: float) -> SteeringVector:
-    """Direction from the response tokens outside [char_start, char_end) to those inside it.
+                            char_end: int, alpha: float, reference: np.ndarray | None = None) -> SteeringVector:
+    """Direction toward the response tokens inside [char_start, char_end).
 
-    rows[i] is the activation of response token i. v = mean(inside) - mean(outside), which
-    cancels what every token of the response shares (the prompt's context, the model's default
-    voice); with nothing outside, v = mean(inside). The result is normalized: its strength is
-    alpha times the model's typical residual norm (SteeringVector.scaled).
+    rows[i] is the activation of response token i. With a `reference` (the mean activation of
+    neutral text, Runtime.reference), v = mean(inside) - reference: what sets the highlight
+    apart from ordinary text, its style and its content both. Without one, v = mean(inside) -
+    mean(outside), which cancels what the whole response shares (its context, and any style
+    that runs through it), leaving mostly what the highlight says; with nothing outside,
+    v = mean(inside). The result is normalized: its strength is alpha times the model's
+    typical residual norm (SteeringVector.scaled).
     """
     if len(rows) != len(spans):
         raise ValueError(f"{len(rows)} activations for {len(spans)} tokens")
@@ -129,8 +132,12 @@ def compute_steering_vector(rows: np.ndarray, spans: list[tuple[int, int]], char
     mask = np.zeros(len(rows), dtype=bool)
     mask[inside] = True
     mean_pos = rows[mask].astype(np.float64).mean(axis=0)
-    n_neg = int((~mask).sum())
-    v = mean_pos - rows[~mask].astype(np.float64).mean(axis=0) if n_neg else mean_pos
+    if reference is not None:
+        n_neg = 0
+        v = mean_pos - reference.astype(np.float64)
+    else:
+        n_neg = int((~mask).sum())
+        v = mean_pos - rows[~mask].astype(np.float64).mean(axis=0) if n_neg else mean_pos
     unit = v / (np.linalg.norm(v) + EPS)
     return SteeringVector(unit.astype(np.float32), float(alpha), char_start, char_end, len(inside), n_neg)
 

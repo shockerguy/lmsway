@@ -1,3 +1,4 @@
+import Slider from './Slider'
 import { MAX_ALPHA, MIN_ALPHA, steerVerb } from './steering'
 import './SteerBar.css'
 
@@ -30,24 +31,24 @@ export default function SteerBar({
             {steerVerb(alpha)} <q>{snippet}</q>
           </>
         ) : (
-          'Select text in the output to steer toward it'
+          'Select text in the output to sway toward/away from it'
         )}
       </p>
       <label className="steer-alpha">
         <span>Strength</span>
-        <input
-          type="range"
+        <Slider
           min={MIN_ALPHA}
           max={MAX_ALPHA}
-          step={0.05}
+          step={0.1}
+          origin={0}
           value={alpha}
-          onChange={(e) => onAlpha(Number(e.target.value))}
-          aria-valuetext={alpha.toFixed(2)}
+          onChange={onAlpha}
+          ariaValueText={alpha.toFixed(2)}
         />
         <output>{alpha.toFixed(2)}</output>
       </label>
       <button type="button" className="steer-clear" disabled={!active} onClick={onClear}>
-        Clear steering
+        Clear sway
       </button>
     </div>
   )

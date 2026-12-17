@@ -1,9 +1,33 @@
+@font-face {
+  font-family: 'VP Pixel';
+  src: url('../public/VPPixel-Simplified.otf') format('opentype');
+  font-weight: 400;
+  font-style: normal;
+}
+
 .app-header {
   border-bottom: 1px solid var(--border); /* spans the full window width */
 
   h1 {
-    margin: 0;
+    font-family: 'VP Pixel';
     padding: 24px 20px;
+  }
+
+  h1, h2 {
+    margin: 0 0 8px 0;
+  }
+
+  .app-title {
+    display: flex;
+    justify-content: center; /* #root centers text; flex row needs this too */
+    align-items: center;
+    gap: 4px;
+  }
+
+  .app-logo {
+    height: 58px; /* 48px * 1.2 */
+    width: auto;
+    image-rendering: pixelated; /* keep 8-bit pixels crisp when scaled */
   }
 }
 

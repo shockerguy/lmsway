@@ -675,7 +675,7 @@ export default function ChatOutput({
         s.mark = s.editMark = null
         setMark(null)
         setSteerSnippet(null)
-        setSteerError(`${reason}, and the text it steered toward was cleared: select text to steer again`)
+        setSteerError(`${reason}, and the swaying text was cleared: select text to sway again`)
       }
       return
     }
@@ -686,7 +686,7 @@ export default function ChatOutput({
         // The span was edited away; the vector it gave cannot be rebuilt.
         s.steer = null
         setSteerSnippet(null)
-        setSteerError(`${reason} and the steered text has since changed: select it again`)
+        setSteerError(`${reason} and the swaying text has since changed: select it again`)
         return
       }
       s.pendingSteer = { span: s.mark, snippet: s.steer.snippet }
@@ -971,7 +971,7 @@ export default function ChatOutput({
     // A new connection is sent the prompt and steering again anyway.
     if (!socket.isOpen) return
     if (!s.prompt) {
-      if (layerChanged) resendSteering('the steering layer changed') // which drops it, if cleared
+      if (layerChanged) resendSteering('the sway layer changed') // which drops it, if cleared
       return
     }
     if (s.dirty) {
@@ -981,7 +981,7 @@ export default function ChatOutput({
         s.steer = s.pendingSteer = null
         s.mark = s.editMark = null
         setSteerSnippet(null)
-        setSteerError('the steering layer changed while the text was being edited: select it again')
+        setSteerError('the sway layer changed while the text was being edited: select it again')
       }
       return
     }
@@ -994,7 +994,7 @@ export default function ChatOutput({
     setError(null)
     setMaxY(Infinity)
     if (socket.send(withText({ type: 'rewind' as const, epoch: s.epoch, length: s.tokens.length }))) s.pendingText = null
-    if (layerChanged) resendSteering('the steering layer changed')
+    if (layerChanged) resendSteering('the sway layer changed')
     pump()
   })
 
@@ -1449,7 +1449,7 @@ export default function ChatOutput({
           onMouseDown={(e) => e.preventDefault()}
           onClick={steerToSelection}
         >
-          Steer toward selection
+          Sway toward selection
         </button>
       )}
     </div>

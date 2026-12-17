@@ -120,12 +120,6 @@
       color: var(--text);
     }
   }
-
-  input[type='range'] {
-    width: 100%;
-    margin: 0;
-    accent-color: var(--accent);
-  }
 }
 
 .settings-label {
@@ -194,16 +188,14 @@
 
 .settings-status {
   display: flex;
-  align-items: baseline;
+  align-items: stretch; /* the line runs the height of the status and the address */
   gap: 8px;
   color: var(--text-h);
 }
 
-.settings-dot {
+.settings-line {
   flex: none;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
+  width: 3px;
   background: #d9a400;
 
   [data-status='open'] > & {

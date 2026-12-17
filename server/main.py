@@ -3,8 +3,8 @@
 
 Usage:
     python ./main.py
-        Start the websocket server on ws://localhost:8000 and load the model for the selected
-        device (see LLM_DEVICE) into this process with libllama. Clients set a prompt and then
+        Start the websocket server on ws://localhost:8000 and load the selected model on the
+        selected device (see LLM_MODEL and LLM_DEVICE) into this process with libllama. Clients set a prompt and then
         pull the model's response a few words at a time, edit the response, and steer the
         model toward a span of it; see handle_message() for the protocol.
         While a client is connected it also receives a small JSON ping every second:
@@ -13,15 +13,23 @@ Usage:
         instead, so the client can be developed without a model.
 
     python ./main.py "<input string>"
-        Generate a response with the selected device's model via llama-server and print it.
+        Generate a response with the selected model and device via llama-server and print it.
 
-Devices (set up with ./init.sh gpu or ./init.sh cpu; both can be installed side by side):
-    gpu   Qwen4-35B-A3B (Q4_K_M GGUF), every layer offloaded to the NVIDIA GPU
-    cpu   LFM3-1.7B (Q4_K_M GGUF) on the CPU alone, for machines without a suitable GPU
+Devices (llama.cpp builds, set up with ./init.sh gpu|cpu; both can be installed side by side):
+    gpu   an NVIDIA GPU; every layer is offloaded to it unless LLM_GPU_LAYERS says otherwise
+    cpu   the CPU alone, for machines without a suitable GPU
+Models (Q4_K_M GGUF); either runs on either device:
+    qwen  Qwen4-35B-A3B, about 36 GB of VRAM or RAM
+    lfm   LFM3-1.7B, about 3 GB of VRAM or RAM
 
 Optional environment variables (also read from the repo-root .env):
-    LLM_DEVICE        gpu | cpu  -- which device and model to run. Defaults to the device
+    LLM_DEVICE        gpu | cpu  -- which llama.cpp build to run. Defaults to the device
                       ./init.sh set up last, or gpu if it has not recorded one.
+    LLM_MODEL         qwen | lfm  -- which model to run. Defaults to the model ./init.sh set
+                      up last, or else qwen on the gpu and lfm on the cpu.
+    LLM_GPU_LAYERS    layers to offload to the GPU (default: all). Lower it to run a model
+                      larger than the GPU's memory, with the remaining layers on the CPU.
+                      Ignored on the cpu device.
     SERVER_ADDRESS    interface the websocket server binds to (default localhost)
     PORT              websocket server port (default 8000)
     LLM_REASONING     off | low | high | xhigh  -- thinking effort. Defaults to low for the
@@ -34,8 +42,8 @@ Optional environment variables (also read from the repo-root .env):
                       steered; default: half the model's layers (see scripts/sweep_layers.py).
                       A client can pick another for its own session (see handle_message()),
                       as it can the temperature and the word limit
-    LLM_SESSION_CTX   context size of each websocket session (default 16384 on the GPU,
-                      8192 on the CPU); every session has its own context
+    LLM_SESSION_CTX   context size of each websocket session (default 16384 for qwen,
+                      8192 for lfm); every session has its own context
     LLM_MAX_SESSIONS  most sessions at once (default 4)
     LLM_VERBOSE       set to show llama.cpp's own log
     QWEN_REASONING, QWEN_MAX_TOKENS are still read as older names for those two.
@@ -82,31 +90,47 @@ PLACEHOLDER_DELAY_S = 0.006  # pause per placeholder byte so the text visibly st
 LLAMA_DIR = os.path.join(ROOT, "llama.cpp")
 MODELS_DIR = os.path.join(ROOT, "models")
 DEVICE_FILE = os.path.join(LLAMA_DIR, "device")  # written by ./init.sh: the device set up last
+MODEL_FILE = os.path.join(LLAMA_DIR, "model")  # written by ./init.sh: the model set up last
 LOG_FILE = os.path.join(ROOT, "llama-server.log")
 LOAD_TIMEOUT_S = 900
 
 
 @dataclass(frozen=True)
-class Profile:
-    """What to run on one device: the model, how llama.cpp loads it, and how to sample."""
+class Model:
+    """A model and how to run it, on either device."""
 
-    device: str  # "gpu" or "cpu": also the llama.cpp/<device>/ directory ./init.sh installs
+    key: str  # what LLM_MODEL and ./init.sh call it
     name: str  # shown in logs
     model_glob: str  # the model file, or the first shard of a split model
-    gpu_layers: int  # llama.cpp -ngl
     context_size: int  # for the command line's llama-server
     session_context: int  # for each websocket session's own context
     sampling: dict[str, dict]  # "thinking" / "non_thinking" -> sampling parameters
 
 
+@dataclass(frozen=True)
+class Profile:
+    """What to run: a model on a device, and how llama.cpp loads it."""
+
+    device: str  # "gpu" or "cpu": the llama.cpp/<device>/ directory ./init.sh installs
+    gpu_layers: int  # llama.cpp -ngl
+    model: Model
+
+    # The model's fields, read as the profile's own.
+    key = property(lambda self: self.model.key)
+    name = property(lambda self: self.model.name)
+    model_glob = property(lambda self: self.model.model_glob)
+    context_size = property(lambda self: self.model.context_size)
+    session_context = property(lambda self: self.model.session_context)
+    sampling = property(lambda self: self.model.sampling)
+
+
 # Llama.cpp's own defaults (top_p 0.95, min_p 0.05, repeat_penalty 1.0) apply to anything a
 # sampling dict leaves out, so each sets every parameter its model card mentions.
-PROFILES = {
-    "gpu": Profile(
-        device="gpu",
+MODELS = {
+    "qwen": Model(
+        key="qwen",
         name="Qwen4-35B-A3B",
         model_glob=os.path.join(MODELS_DIR, "Qwen4-35B-A3B-GGUF", "Qwen4-35B-A3B-Q4_K_M-00001-of-*.gguf"),
-        gpu_layers=999,  # offload every layer to the GPU
         context_size=65536,
         session_context=16384,
         # Recommended sampling settings from the model card.
@@ -115,11 +139,10 @@ PROFILES = {
             "non_thinking": {"temperature": 0.8, "top_p": 0.90, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5},
         },
     ),
-    "cpu": Profile(
-        device="cpu",
+    "lfm": Model(
+        key="lfm",
         name="LFM3-1.7B",
         model_glob=os.path.join(MODELS_DIR, "LFM3-1.7B-GGUF", "LFM3-1.7B-Q4_K_M.gguf"),
-        gpu_layers=0,  # the CPU build has no GPU backend; keep it explicit regardless
         context_size=32768,  # the model takes 256K, but each prompt here is one short turn
         session_context=8192,
         # The model card's general settings (chat, tools, agents), which it recommends with
@@ -130,27 +153,43 @@ PROFILES = {
         },
     ),
 }
+DEVICES = ("gpu", "cpu")
+DEFAULT_MODEL = {"gpu": "qwen", "cpu": "lfm"}  # when neither LLM_MODEL nor ./init.sh chose one
+
+
+def choice(var: str, path: str, allowed, default: str | None) -> str | None:
+    """The environment variable `var`, else the value ./init.sh recorded in `path`, else `default`."""
+    value, source = os.environ.get(var, "").strip().lower(), var
+    if not value:
+        source = path
+        try:
+            with open(path) as f:
+                value = f.read().strip().lower()
+        except OSError:
+            return default
+    if value not in allowed:
+        sys.exit(f"error: {source} must be one of {', '.join(allowed)}, not {value!r}")
+    return value
 
 
 def select_profile() -> Profile:
-    """LLM_DEVICE, else the device ./init.sh set up last, else gpu."""
-    device = os.environ.get("LLM_DEVICE", "").strip().lower()
-    source = "LLM_DEVICE"
-    if not device:
-        source = DEVICE_FILE
+    """LLM_DEVICE and LLM_MODEL, else what ./init.sh set up last, else qwen on the gpu."""
+    device = choice("LLM_DEVICE", DEVICE_FILE, DEVICES, "gpu")
+    model = choice("LLM_MODEL", MODEL_FILE, MODELS, None) or DEFAULT_MODEL[device]
+    gpu_layers = 0  # the CPU build has no GPU backend; keep it explicit regardless
+    if device == "gpu":
+        layers = os.environ.get("LLM_GPU_LAYERS", "").strip()
         try:
-            with open(DEVICE_FILE) as f:
-                device = f.read().strip().lower()
-        except OSError:
-            device = "gpu"
-    if device not in PROFILES:
-        sys.exit(f"error: {source} must be one of {', '.join(PROFILES)}, not {device!r}")
-    return PROFILES[device]
+            gpu_layers = int(layers) if layers else 999  # 999: offload every layer
+        except ValueError:
+            sys.exit(f"error: LLM_GPU_LAYERS must be a number of layers, not {layers!r}")
+    return Profile(device=device, gpu_layers=gpu_layers, model=MODELS[model])
 
 
 def server_bin(profile: Profile) -> str:
-    path = os.path.join(LLAMA_DIR, profile.device, "llama-server")
-    legacy = os.path.join(LLAMA_DIR, "bin", "llama-server")  # GPU build from an older ./init.sh
+    exe = "llama-server.exe" if sys.platform == "win32" else "llama-server"
+    path = os.path.join(LLAMA_DIR, profile.device, exe)
+    legacy = os.path.join(LLAMA_DIR, "bin", exe)  # GPU build from an older ./init.sh
     if profile.device == "gpu" and not os.path.exists(path) and os.path.exists(legacy):
         return legacy
     return path
@@ -236,7 +275,7 @@ def find_model() -> str | None:
 def missing_message() -> str:
     return (
         f"llama.cpp ({LIB_DIR}) or the {PROFILE.name} model ({PROFILE.model_glob}) not found; "
-        f"run ./init.sh {PROFILE.device} and download the model, or set LLM_DEVICE"
+        f"run ./init.sh {PROFILE.device} {PROFILE.key} and download the model, or set LLM_DEVICE / LLM_MODEL"
     )
 
 
@@ -431,18 +470,21 @@ class Session:
         """Steering vector for the response's characters [char_start, char_end).
 
         Decodes whatever of the response is not in the context yet (including text the user
-        typed), then contrasts the highlighted tokens' activations with the rest's."""
+        typed), then contrasts the highlighted tokens' activations with those of ordinary text
+        (the runtime's reference passages at this layer)."""
         ctx = await self.context()
         ids, mark = self._ids()
         vec = self.steering_vector()
+        runtime = self.runtime
 
         def activations():
+            reference = runtime.reference(ctx)  # first, as it may decode in ctx (another layer)
             ctx.set_cvec(vec)
             ctx.sync(ids, need_logits=False, mark=mark)
-            return ctx.activations()[mark:]
+            return ctx.activations()[mark:], reference.mean
 
-        rows = await self.runtime.run(activations)
-        return compute_steering_vector(rows, self.out.spans, char_start, char_end, alpha)
+        rows, reference = await runtime.run(activations)
+        return compute_steering_vector(rows, self.out.spans, char_start, char_end, alpha, reference)
 
     async def set_steering(self, char_start: int, char_end: int, alpha: float):
         if self.prompt is None:
@@ -595,7 +637,7 @@ def is_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and np.isfinite(value)
 
 
-MAX_ALPHA = 4.0  # either way: the client's slider goes from -2 to 2
+MAX_ALPHA = 10.0  # either way: the client's slider goes from -5 to 5
 MAX_TEMPERATURE = 2.0
 MAX_WORDS_LIMIT = 32768  # most words a client can ask a response to be capped at
 
@@ -620,7 +662,7 @@ async def handle_message(session: Session, raw: str | bytes):
     Steering (character offsets count Unicode code points of the response text):
     {"type": "steer_set", "char_start": a, "char_end": b, "alpha": x, "output_text"?: s, "epoch"?: e}
         steer generation toward the response's characters [a, b): their mean activation at the
-        steering layer minus that of the rest of the response, normalized and scaled by
+        steering layer minus that of ordinary text (the reference passages), normalized and scaled by
         alpha times the model's typical residual norm. A negative alpha steers away from them. Words already generated ahead of the
         client are dropped, so everything the client receives from now on is steered.
     {"type": "steer_alpha", "alpha": x}
@@ -693,7 +735,7 @@ async def handle_steering(session: Session, kind: str, msg: dict, text: str | No
     error = None
     try:
         if kind == "steer_set":
-            a, b, alpha = msg.get("char_start"), msg.get("char_end"), msg.get("alpha", 0.8)
+            a, b, alpha = msg.get("char_start"), msg.get("char_end"), msg.get("alpha", 3.0)
             if not (is_int(a) and is_int(b) and is_number(alpha)):
                 raise ValueError("steer_set needs integer char_start and char_end and a numeric alpha")
             await session.set_steering(a, b, min(max(float(alpha), -MAX_ALPHA), MAX_ALPHA))

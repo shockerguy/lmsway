@@ -1,0 +1,104 @@
+/* Geometry: the knob's center sits at --knob-w/2 + p * (100% - --knob-w) along the track, so the
+   knob stays inside it at both ends. The invisible input is wider than the track by
+   --hit-w - --knob-w, so its --hit-w wide thumb is centered on the knob all the way along. */
+.slider {
+  --track-h: 12px;
+  --knob-w: 6px; /* set from Slider.tsx, which needs it too */
+  --hit-w: 22px;
+  --hit-h: 28px;
+  --fill: var(--accent);
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: var(--hit-h);
+  min-width: 0;
+
+  &[data-negative] {
+    --fill: var(--negative);
+  }
+}
+
+.slider-track {
+  position: relative;
+  flex: 1;
+  height: var(--track-h);
+  background: var(--border);
+}
+
+.slider-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--knob-w) / 2 + var(--lo) * (100% - var(--knob-w)));
+  right: calc(100% - var(--knob-w) / 2 - var(--hi) * (100% - var(--knob-w)));
+  background: var(--fill);
+  transition: background-color 0.15s;
+
+  [data-origin='min'] > .slider-track > & {
+    left: 0;
+  }
+}
+
+.slider-wake {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+}
+
+.slider-knob {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--p) * (100% - var(--knob-w)));
+  width: var(--knob-w);
+  background: var(--text-h);
+
+  .slider:has(input:focus-visible) & {
+    outline: 2px solid var(--accent-border);
+    outline-offset: 2px;
+  }
+}
+
+.slider input[type='range'] {
+  position: absolute;
+  top: 0;
+  left: calc((var(--knob-w) - var(--hit-w)) / 2);
+  width: calc(100% + var(--hit-w) - var(--knob-w));
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+
+  &::-webkit-slider-runnable-track {
+    height: 100%;
+    background: transparent;
+  }
+
+  &::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: var(--hit-w);
+    height: var(--hit-h);
+    border: none;
+    background: transparent;
+  }
+
+  &::-moz-range-track {
+    height: 100%;
+    background: transparent;
+  }
+
+  &::-moz-range-thumb {
+    width: var(--hit-w);
+    height: var(--hit-h);
+    border: none;
+    border-radius: 0;
+    background: transparent;
+  }
+}

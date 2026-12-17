@@ -6,6 +6,7 @@ build may change them: check_layout() catches the most likely breakage (the defa
 coming back as garbage) when the library is loaded.
 """
 import ctypes
+import glob
 import os
 import sys
 from ctypes import (
@@ -122,6 +123,15 @@ class Lib:
     def __init__(self, lib_dir: str):
         if sys.platform == "win32":
             os.add_dll_directory(lib_dir)
+            # ggml loads its backends with plain LoadLibraryW, which ignores add_dll_directory,
+            # so ggml-cuda.dll would not find the CUDA runtime ./init.sh puts next to it. Load
+            # that runtime by full path first (cuBLASLt before cuBLAS, which imports it): the
+            # backend's imports then resolve to these modules, not to a system CUDA install.
+            self._cuda_runtime = [
+                ctypes.WinDLL(path)
+                for pattern in ("cudart64_*.dll", "cublasLt64_*.dll", "cublas64_*.dll")
+                for path in sorted(glob.glob(os.path.join(lib_dir, pattern)))
+            ]
             names = ("ggml-base.dll", "ggml.dll", "llama.dll")
         elif sys.platform == "darwin":
             names = ("libggml-base.dylib", "libggml.dylib", "libllama.dylib")

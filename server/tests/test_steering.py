@@ -54,6 +54,19 @@ def test_one_token_selection():
     assert np.allclose(v.unit, expected / np.linalg.norm(expected), atol=1e-6)
 
 
+def test_reference_replaces_the_rest_of_the_response():
+    # The highlight and the rest share a style (axis 1) that ordinary text lacks; contrasted
+    # with the reference, the vector keeps it, as well as what only the highlight has (axis 0).
+    rows = np.array([[0, 1, 0], [0, 1, 0], [1, 1, 0], [1, 1, 0]], np.float32)
+    reference = np.array([0, 0, 0], np.float32)
+    v = compute_steering_vector(rows, [(0, 1), (1, 2), (2, 3), (3, 4)], 2, 4, alpha=1.0, reference=reference)
+    assert v.n_pos == 2 and v.n_neg == 0
+    assert np.allclose(v.unit, np.array([1, 1, 0]) / np.sqrt(2), atol=1e-6)
+    # Without it, the shared style cancels out.
+    v = compute_steering_vector(rows, [(0, 1), (1, 2), (2, 3), (3, 4)], 2, 4, alpha=1.0)
+    assert np.allclose(v.unit, [1, 0, 0], atol=1e-6)
+
+
 def test_full_text_selection_falls_back_to_the_mean():
     rows = np.array([[1, 0, 0], [3, 0, 0], [2, 2, 0]], np.float32)
     v = compute_steering_vector(rows, [(0, 1), (1, 2), (2, 3)], 0, 3, alpha=1.0)

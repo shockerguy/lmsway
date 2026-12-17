@@ -59,7 +59,7 @@ export type ClientMessage =
   | { type: 'generate'; epoch: number; count: number; output_text?: string }
   /**
    * Steer generation toward the response's characters [char_start, char_end), counted in
-   * Unicode code points, with strength `alpha` (-2 to 2: a negative one steers away from them).
+   * Unicode code points, with strength `alpha` (-5 to 5: a negative one steers away from them).
    */
   | { type: 'steer_set'; epoch: number; char_start: number; char_end: number; alpha: number; output_text?: string }
   /** Change the strength of the current steering. */

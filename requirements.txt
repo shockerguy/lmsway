@@ -16,14 +16,30 @@ jinja2==3.1.6
 pytest==9.2.0
 
 # This package provides the `hf` CLI used to download the model weights into server/models/:
-# ggml-org/Qwen4-35B-A3B-GGUF (Q4_K_M) for the GPU, LiquidAI/LFM3-1.7B-GGUF (Q4_K_M) for the CPU.
+# ggml-org/Qwen4-35B-A3B-GGUF (Q4_K_M) and LiquidAI/LFM3-1.7B-GGUF (Q4_K_M). Either model
+# runs on either backend (GPU or CPU). The CLI is in .venv/bin/ on Linux, .venv/Scripts/ on Windows.
 # The hf_xet extra enables faster downloads from Hugging Face's Xet storage.
 huggingface_hub[hf_xet]==2.7.0
 
-# Not installable with pip (./init.sh gpu|cpu installs llama.cpp; server/main.py loads its
-# libllama.so in-process with ctypes, see server/llama_ffi.py):
-#   - GPU: llama.cpp prebuilt CUDA binaries (release b13171, ubuntu-cuda-12.8-x64, plus the
-#     matching cudart package) unpacked into server/llama.cpp/gpu/, and an NVIDIA driver
-#     with CUDA 12.x support or newer
-#   - CPU: llama.cpp prebuilt CPU binaries (release b13171, ubuntu-x64 or ubuntu-arm64)
-#     unpacked into server/llama.cpp/cpu/; they need libgomp1 and libssl3 from the system
+# Not installable with pip (./init.sh gpu|cpu [qwen|lfm] installs llama.cpp; on Windows run
+# it from Git Bash: bash init.sh gpu|cpu [qwen|lfm]). server/main.py loads it in-process with ctypes (see
+# server/llama_ffi.py): libllama.so on Linux, llama.dll on Windows. Everything goes inside
+# the repo under server/llama.cpp/<gpu|cpu>/; no system environment variables are changed.
+#
+# Linux:
+#   - GPU: llama.cpp prebuilt CUDA binaries (release b13171, ubuntu-cuda-12.8-x64), plus the
+#     matching cudart package if the system lacks the CUDA 12 runtime; needs an NVIDIA
+#     driver with CUDA 12.x support or newer
+#   - CPU: llama.cpp prebuilt CPU binaries (release b13171, ubuntu-x64 or ubuntu-arm64);
+#     they need libgomp1 and libssl3 from the system
+#
+# Windows:
+#   - GPU (x64 only): llama.cpp prebuilt CUDA binaries (release b13171, win-cuda-13.5-x64
+#     if the driver supports CUDA 13 and all GPUs have compute capability >= 7.5, else
+#     win-cuda-12.4-x64). The matching cudart-llama-bin-win-cuda-<13.5|12.4>-x64 runtime is
+#     always unpacked next to it (a system CUDA toolkit is not used); needs an NVIDIA
+#     driver with CUDA 12.x support or newer
+#   - CPU: llama.cpp prebuilt CPU binaries (release b13171, win-cpu-x64 or win-cpu-arm64);
+#     they bundle their OpenMP runtime, so no libgomp/libssl
+#   - Both builds need the Microsoft Visual C++ Redistributable (msvcp140.dll,
+#     vcruntime140.dll, vcruntime140_1.dll); init.sh checks for it but does not install it

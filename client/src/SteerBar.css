@@ -37,9 +37,8 @@
   align-items: center;
   gap: 8px;
 
-  input {
-    width: 110px;
-    accent-color: var(--accent);
+  .slider {
+    width: 140px;
   }
 
   output {

@@ -1,6 +1,7 @@
 import { useState, type FormEvent, type ReactNode } from 'react'
 import { defaultServer, type ConnectionStatus, type ServerAddress, type ServerMessage, type SessionConfig } from './serverSocket'
 import AutoToggle from './AutoToggle'
+import Slider from './Slider'
 import { MAX_ALPHA, MIN_ALPHA, steerVerb } from './steering'
 import { MAX_RESPONSE_WORDS, MAX_TEMPERATURE, MIN_TEMPERATURE, isDefaultServer } from './settings'
 import './SettingsPanel.css'
@@ -81,7 +82,7 @@ export default function SettingsPanel({
 
         <Section title="Server">
           <p className="settings-status" data-status={status}>
-            <span className="settings-dot" aria-hidden="true" />
+            <span className="settings-line" aria-hidden="true" />
             <span>
               {STATUS_TEXT[status]}
               <span className="settings-url">{url}</span>
@@ -109,14 +110,14 @@ export default function SettingsPanel({
             <span className="settings-label">
               Strength <output>{alpha.toFixed(2)}</output>
             </span>
-            <input
-              type="range"
+            <Slider
               min={MIN_ALPHA}
               max={MAX_ALPHA}
-              step={0.05}
+              step={0.1}
+              origin={0}
               value={alpha}
-              onChange={(e) => onAlpha(Number(e.target.value))}
-              aria-valuetext={alpha.toFixed(2)}
+              onChange={onAlpha}
+              ariaValueText={alpha.toFixed(2)}
             />
             <span className="settings-scale" aria-hidden="true">
               <span>Away</span>
@@ -157,15 +158,14 @@ export default function SettingsPanel({
                 onClick={() => onConfig({ temperature: null })}
               />
             </label>
-            <input
+            <Slider
               id="settings-temperature"
-              type="range"
               min={MIN_TEMPERATURE}
               max={MAX_TEMPERATURE}
               step={0.05}
               value={temperature ?? 0.8}
-              onChange={(e) => onConfig({ temperature: Number(e.target.value) })}
-              aria-valuetext={temperature !== null ? temperature.toFixed(2) : 'server default'}
+              onChange={(temperature) => onConfig({ temperature })}
+              ariaValueText={temperature !== null ? temperature.toFixed(2) : 'server default'}
             />
             <span className="settings-hint">
               {config.temperature === null ? 'The model’s default. ' : ''}0 always picks the likeliest word.
@@ -187,7 +187,7 @@ export default function SettingsPanel({
         {configStatus?.error && <p className="settings-error">Server: {configStatus.error}</p>}
 
         {/* More settings are planned: add each as a <Section> above this note. */}
-        <p className="settings-note">More settings are on the way.</p>
+        <p className="settings-note">Finer tuning coming soon</p>
       </div>
     </aside>
   )

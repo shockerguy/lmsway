@@ -37,6 +37,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from reference_passages import REFERENCE_PASSAGES
+
 # Positions between memory checkpoints of models whose memory cannot simply be truncated
 # (hybrid and recurrent models, sliding-window attention). Rolling back restores the newest
 # checkpoint at or before the target and re-decodes from there.
@@ -44,14 +46,6 @@ CHECKPOINT_INTERVAL = 32
 MAX_CHECKPOINT_BYTES = 256 << 20
 PENALTY_LAST_N = 64  # llama-server's default window for repetition penalties
 
-# Neutral text the residual norm is calibrated on: steering strength alpha is a multiple of
-# the median residual norm at the steering layer, so it means the same thing for every model.
-CALIBRATION_TEXT = (
-    "The library opens at nine in the morning and closes at six in the evening. Visitors can "
-    "borrow up to five books at a time, and most loans last three weeks. The reading room on "
-    "the second floor has tables, power outlets and a small collection of reference works. "
-    "Printing and copying are available near the front desk for a small fee."
-)
 
 
 class GenerationError(Exception):
@@ -515,15 +509,24 @@ def lib_eval_callback(lib, owner: LlamaContext):
     return EVAL_CALLBACK(callback)
 
 
+@dataclass(frozen=True)
+class Reference:
+    """Ordinary text at one layer: what a steering vector is measured from (Runtime.reference)."""
+
+    mean: np.ndarray  # mean activation of the reference replies, each reply weighing the same
+    norm: float  # median residual norm over their tokens: the unit of steering strength
+
+
 class Runtime:
     """Shared by every session: the model, its tokenizer and the worker thread."""
 
     n_embd: int
     n_layer: int
     layer: int
-    baseline_norm: float  # median residual norm at the steering layer
+    baseline_norm: float  # median residual norm at the steering layer (its Reference.norm)
     steer_norm: float  # steering vector length at alpha 1 (see calibration.calibrate_strength)
     max_words: int
+    reference_passages: tuple[tuple[str, str], ...] = REFERENCE_PASSAGES  # (prompt, reply)
 
     def __init__(self):
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="llama")
@@ -533,6 +536,7 @@ class Runtime:
         self.contexts = 0
         self.max_contexts = int(os.environ.get("LLM_MAX_SESSIONS") or 4)
         self.layer_steer_norms: dict[int, float] = {}  # steer_norm at layers other than `layer`
+        self.references: dict[int, Reference] = {}  # by layer
 
     async def run(self, fn, *args):
         return await asyncio.get_running_loop().run_in_executor(self.executor, fn, *args)
@@ -596,24 +600,37 @@ class Runtime:
     def _prompt_ids(self, prompt: str) -> list[int]:
         raise NotImplementedError
 
-    def calibrate(self, ctx: Context, text: str = CALIBRATION_TEXT) -> float:
-        """Median residual norm at the context's layer over `text` (first token left out:
-        the first position is an attention sink with an outsized norm)."""
-        ids = self.tokenize(text)
-        ctx.set_cvec(None)
-        ctx.sync(ids, need_logits=False)
-        norms = np.linalg.norm(ctx.activations()[1:], axis=1)
-        return float(statistics.median(norms.tolist())) if len(norms) else 1.0
+    def reference(self, ctx: Context) -> Reference:
+        """The reference passages' activations at ctx.layer, unsteered.
+
+        Each reply is decoded as the response to its prompt, as a response in the app is, and
+        only its tokens count. The first time a layer is asked for this decodes the passages in
+        `ctx`, replacing what it held: call it on the worker thread, before syncing ctx to
+        anything else."""
+        ref = self.references.get(ctx.layer)
+        if ref is None:
+            means, norms = [], []
+            ctx.set_cvec(None)
+            for prompt, reply in self.reference_passages:
+                prompt_ids = self.prompt_ids(prompt)
+                ctx.sync(prompt_ids + self.tokenize(reply), need_logits=False, mark=len(prompt_ids))
+                rows = ctx.activations()[len(prompt_ids):]
+                means.append(rows.astype(np.float64).mean(axis=0))
+                norms.append(np.linalg.norm(rows, axis=1))
+            ref = Reference(np.mean(means, axis=0).astype(np.float32),
+                            float(statistics.median(np.concatenate(norms).tolist())))
+            self.references[ctx.layer] = ref
+        return ref
 
 
     def steer_norm_at(self, ctx: Context) -> float:
         """steer_norm for steering at ctx.layer. It was calibrated at `layer` only; another
         layer keeps the same multiple of its own median residual norm. Measuring that decodes
-        a short text in `ctx`, so call it on the worker thread, right after set_layer."""
+        the reference passages in `ctx`, so call it on the worker thread, right after set_layer."""
         if ctx.layer == self.layer:
             return self.steer_norm
         if ctx.layer not in self.layer_steer_norms:
-            self.layer_steer_norms[ctx.layer] = self.steer_norm * self.calibrate(ctx) / self.baseline_norm
+            self.layer_steer_norms[ctx.layer] = self.steer_norm * self.reference(ctx).norm / self.baseline_norm
         return self.layer_steer_norms[ctx.layer]
 
 
@@ -708,7 +725,7 @@ class LlamaRuntime(Runtime):
         self.eos_text = self.token_text_special(lib.llama_vocab_eos(self.vocab))
         ctx = self._new_context()
         try:
-            self.baseline_norm = self.calibrate(ctx)
+            self.baseline_norm = self.reference(ctx).norm
             fixed = os.environ.get("STEER_NORM")
             if fixed:
                 self.steer_norm = float(fixed) * self.baseline_norm
@@ -883,6 +900,11 @@ class FakeRuntime(Runtime):
     """Lorem ipsum, whatever the prompt; used when no model is installed, and by tests."""
 
     PROMPT_END = 0x1E  # record separator: ends the fake chat template
+    # Short: the fake tokenizer spends a token per byte.
+    reference_passages = (
+        ("Say something.", "The library opens at nine and closes at six."),
+        ("And another thing?", "Most loans last three weeks, and printing costs a little."),
+    )
 
     def __init__(self, delay: float = 0.0, truncatable: bool = True, n_embd: int = 16,
                  session_ctx: int = 8192, n_batch: int = 64, layer: int = 2, max_words: int | None = None):
@@ -904,7 +926,7 @@ class FakeRuntime(Runtime):
 
     def _load(self):
         ctx = self._new_context()
-        self.baseline_norm = self.calibrate(ctx)
+        self.baseline_norm = self.reference(ctx).norm
         self.steer_norm = self.baseline_norm
 
     def _new_context(self) -> Context:

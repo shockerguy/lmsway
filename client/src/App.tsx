@@ -86,7 +86,11 @@ function App() {
   return (
     <>
       <header className="app-header">
-        <h1>LMSway</h1>
+        <div className="app-title">
+          <h1>LMSway</h1>
+          <img src="/logo-8-bit.png" alt="" className="app-logo" height={'10px'} />
+        </div>
+        <h2>Concept Injection Platform</h2>
       </header>
       <div className="app-main">
         <main className="chat">
@@ -119,7 +123,7 @@ function App() {
               <button
                 type="button"
                 className="chatbox-clear"
-                title="Clear the prompt and the response (steering stays)"
+                title="Clear the prompt and the response (sway stays)"
                 disabled={!input && tokenCount === 0}
                 onClick={() => {
                   setInput('')
