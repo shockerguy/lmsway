@@ -88,7 +88,7 @@ function App() {
       <header className="app-header">
         <div className="app-title">
           <h1>LMSway</h1>
-          <img src="/logo-8-bit.png" alt="" className="app-logo" height={'10px'} />
+          <img src="/logo-8-bit.png" alt="" className="app-logo" />
         </div>
         <h2>Concept Injection Platform</h2>
       </header>
